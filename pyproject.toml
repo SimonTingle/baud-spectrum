@@ -1,0 +1,53 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "baudspectrum"
+version = "0.1.0"
+description = "Encode URLs as retro ZX Spectrum-style tape audio (plus AFSK/ultrasonic); listen, decode, open in browser."
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+dependencies = [
+    "numpy",
+    "scipy",
+    "sounddevice",
+    "soundfile",
+    "reedsolo",
+    "rich",
+    "pyyaml",
+    "click",
+    "platformdirs",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "ruff",
+    "mypy",
+    "pyright",
+    "pyinstaller",
+]
+
+[project.scripts]
+baudspectrum = "baudspectrum.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/baudspectrum"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+files = ["src"]
+strict = true
+ignore_missing_imports = true
+
+[tool.pyright]
+include = ["src"]
+typeCheckingMode = "basic"

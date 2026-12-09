@@ -1,0 +1,37 @@
+# baud-spectrum configuration example.
+# Copy to the default location (see `platformdirs` user_config_dir("baudspectrum"))
+# as config.yaml, or pass a path with `baudspectrum listen --config <path>`.
+# Every key is optional; the values shown are the built-in defaults.
+
+# Signal family to listen for: auto | spectrum | afsk | ultrasonic
+mode: auto
+
+# ZX Spectrum speed used for encoding and for decoding Spectrum signals:
+# rom | turbo | hyper
+speed: turbo
+
+# Audio input/output device: an integer index, a device name substring, or null
+# for the system default. See `baudspectrum listen --help` for the device list.
+device: null
+
+# Visual feedback style: bar | border | wave
+visual: border
+
+# Show the boot-screen theme on start-up.
+theme: true
+
+# Trust policy for opening domains. tofu = confirm the first URL per domain, then open silently.
+trust: tofu
+
+# Ignore the same URL if it was already decoded within this many seconds.
+dedupe_s: 30
+
+# Minimum seconds between two browser opens.
+min_interval_s: 5
+
+# Play a short beep when a URL is opened.
+beep: true
+
+# Paths are optional; platformdirs defaults are used when omitted.
+# history_path: ~/.local/share/baudspectrum/history.json
+# log_path: ~/.cache/baudspectrum/log/baudspectrum.log

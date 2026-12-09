@@ -1,0 +1,238 @@
+"""Microphone listener pipeline.
+
+audio.stream -> AGC -> Detector (auto mode) -> Demod -> framing.parse ->
+prefix.decode -> security.validate -> Opener.
+
+Modem and audio modules are imported inside :func:`run` so this module stays
+importable without audio hardware or the modem package being complete.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, Protocol
+
+import numpy as np
+
+from baudspectrum.codec import fec, framing, prefix
+from baudspectrum.codec.types import Mode
+from baudspectrum.config import Config
+from baudspectrum.rx import security
+from baudspectrum.rx.opener import Opener
+
+if TYPE_CHECKING:
+    from baudspectrum.modem.agc import AGC
+    from baudspectrum.modem.detect import Detector
+
+log = logging.getLogger("baudspectrum.rx.listener")
+
+SR = 44100
+BLOCKSIZE = 2048
+LEVEL_BINS = 64
+BURST_PAIR_WINDOW_S = 2.0  # second copy of a burst arrives this soon after the first
+IDLE_SILENCE_S = 1.0  # auto mode returns to detection after this much silence
+SILENCE_RMS = 1e-3
+REPLAY_CHUNKS = 32  # ~1.5 s of audio replayed into a demodulator once detected
+
+_SPECTRUM_MODES = (Mode.SPECTRUM_ROM, Mode.SPECTRUM_TURBO, Mode.SPECTRUM_HYPER)
+_SPECTRUM_BY_SPEED = {
+    "rom": Mode.SPECTRUM_ROM,
+    "turbo": Mode.SPECTRUM_TURBO,
+    "hyper": Mode.SPECTRUM_HYPER,
+}
+
+
+@dataclass
+class Event:
+    kind: Literal["level", "mode", "bytes", "url", "error"]
+    data: object  # 'level' carries a LEVEL_BINS-length float32 log spectrum
+
+
+class _Demod(Protocol):
+    def feed(self, chunk: np.ndarray) -> list[bytes]: ...
+
+    def flush(self) -> list[bytes]: ...
+
+
+def _fixed_mode(cfg: Config) -> Mode | None:
+    """Return the mode forced by ``cfg.mode``, or None for auto detection."""
+    if cfg.mode == "auto":
+        return None
+    if cfg.mode == "spectrum":
+        try:
+            return _SPECTRUM_BY_SPEED[cfg.speed]
+        except KeyError as exc:
+            raise ValueError(f"unknown speed: {cfg.speed!r}") from exc
+    if cfg.mode == "afsk":
+        return Mode.AFSK
+    if cfg.mode == "ultrasonic":
+        return Mode.ULTRASONIC
+    raise ValueError(f"unknown listen mode: {cfg.mode!r}")
+
+
+def _level(raw: np.ndarray) -> np.ndarray:
+    """Log magnitude spectrum of one chunk, averaged into LEVEL_BINS bands (dB)."""
+    n = raw.size
+    if n == 0:
+        return np.full(LEVEL_BINS, -200.0, dtype=np.float32)
+    mag = np.abs(np.fft.rfft(raw * np.hanning(n)))
+    bands = np.array_split(mag, LEVEL_BINS)
+    means = np.array([b.mean() if b.size else 0.0 for b in bands], dtype=np.float64)
+    return (20.0 * np.log10(means + 1e-10)).astype(np.float32)
+
+
+def _rms(raw: np.ndarray) -> float:
+    if raw.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(raw.astype(np.float64) ** 2)))
+
+
+def _log_rejected(data: bytes) -> None:
+    """Explain why a demodulated frame was discarded (for the log only)."""
+    core = fec.recover(data)
+    if core is None:
+        log.warning("frame discarded: FEC could not recover it")
+    elif len(core) >= 5 and core[:2] == b"BS":
+        if framing.crc16(core[2:-2]) != int.from_bytes(core[-2:], "big"):
+            log.warning("frame discarded: bad CRC")
+        else:
+            log.warning("frame discarded: unsupported frame")
+    else:
+        log.warning("frame discarded: bad magic")
+
+
+class _Listener:
+    def __init__(
+        self,
+        on_event: Callable[[Event], None],
+        opener: Opener,
+        gain: AGC,
+        detector: Detector,
+        make_demod: Callable[[Mode], _Demod],
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._emit = on_event
+        self._opener = opener
+        self._agc = gain
+        self._detector = detector
+        self._make_demod = make_demod
+        self._clock = clock
+        self._demod: _Demod | None = None
+        self._fixed = False
+        self._replay: deque[np.ndarray] = deque(maxlen=REPLAY_CHUNKS)
+        self._last_active = clock()
+        self._last_url: str | None = None
+        self._last_url_t: float | None = None
+
+    def start(self, mode: Mode, fixed: bool) -> None:
+        self._demod = self._make_demod(mode)
+        self._fixed = fixed
+        self._emit(Event("mode", mode))
+
+    async def process(self, raw: np.ndarray) -> None:
+        self._emit(Event("level", _level(raw)))
+        now = self._clock()
+        if _rms(raw) > SILENCE_RMS:
+            self._last_active = now
+        x = self._agc.process(raw)
+
+        frames: list[bytes] = []
+        if self._demod is None:
+            self._replay.append(x)
+            mode = self._detector.feed(x)
+            if mode is None:
+                return
+            self.start(mode, fixed=False)
+            self._detector.reset()
+            assert self._demod is not None
+            for chunk in self._replay:
+                frames.extend(self._demod.feed(chunk))
+            self._replay.clear()
+        else:
+            frames = self._demod.feed(x)
+
+        for data in frames:
+            await self._handle(data)
+
+        if not self._fixed and self._demod is not None and now - self._last_active > IDLE_SILENCE_S:
+            await self.finish()
+
+    async def finish(self) -> None:
+        """Flush the demodulator and, in auto mode, return to detection."""
+        if self._demod is None:
+            return
+        frames = self._demod.flush()
+        if not self._fixed:
+            self._demod = None
+            self._detector.reset()
+            self._replay.clear()
+        for data in frames:
+            await self._handle(data)
+
+    async def _handle(self, data: bytes) -> None:
+        self._emit(Event("bytes", data))
+        frame = framing.parse(data)
+        if frame is None:
+            _log_rejected(data)
+            return
+        try:
+            url = security.validate(prefix.decode(frame.payload))
+        except (ValueError, security.InvalidURL) as exc:
+            log.warning("frame rejected: %s", exc)
+            return
+
+        # First copy of a burst pair wins; the identical second copy is ignored.
+        now = self._clock()
+        if (
+            url == self._last_url
+            and self._last_url_t is not None
+            and now - self._last_url_t < BURST_PAIR_WINDOW_S
+        ):
+            log.debug("duplicate burst copy ignored")
+            return
+        self._last_url, self._last_url_t = url, now
+
+        self._emit(Event("url", url))
+        # Opener may block on the confirm dialog; keep the audio loop responsive.
+        await asyncio.to_thread(self._opener.maybe_open, url)
+
+
+async def run(
+    cfg: Config,
+    on_event: Callable[[Event], None],
+    confirm: Callable[[str], bool],
+) -> None:
+    """Listen on the configured input device until the stream ends or is cancelled."""
+    from baudspectrum.io import audio
+    from baudspectrum.modem import afsk, agc, detect, spectrum, ultrasonic
+
+    def make_demod(mode: Mode) -> _Demod:
+        if mode in _SPECTRUM_MODES:
+            return spectrum.Demod(SR)
+        if mode is Mode.AFSK:
+            return afsk.Demod(SR)
+        return ultrasonic.Demod(SR)
+
+    fixed = _fixed_mode(cfg)
+    listener = _Listener(
+        on_event,
+        Opener(cfg, confirm),
+        agc.AGC(sr=SR),
+        detect.Detector(sr=SR),
+        make_demod,
+    )
+    try:
+        if fixed is not None:
+            listener.start(fixed, fixed=True)
+        async for raw in audio.stream(device=cfg.device, sr=SR, blocksize=BLOCKSIZE):
+            await listener.process(raw)
+        await listener.finish()
+    except Exception as exc:
+        log.exception("listener failed")
+        on_event(Event("error", str(exc)))
+        raise
