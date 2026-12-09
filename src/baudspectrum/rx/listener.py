@@ -1,7 +1,7 @@
 """Microphone listener pipeline.
 
 audio.stream -> AGC -> Detector (auto mode) -> Demod -> framing.parse ->
-prefix.decode -> security.validate -> Opener.
+payload.decode -> (URL: Opener | other types: logged and emitted as 'text').
 
 Modem and audio modules are imported inside :func:`run` so this module stays
 importable without audio hardware or the modem package being complete.
@@ -19,10 +19,10 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 import numpy as np
 
-from baudspectrum.codec import fec, framing, prefix
-from baudspectrum.codec.types import Mode
+from baudspectrum.codec import fec, framing
+from baudspectrum.codec import payload as payload_codec
+from baudspectrum.codec.types import Mode, PayloadType
 from baudspectrum.config import Config
-from baudspectrum.rx import security
 from baudspectrum.rx.opener import Opener
 
 if TYPE_CHECKING:
@@ -49,8 +49,10 @@ _SPECTRUM_BY_SPEED = {
 
 @dataclass
 class Event:
-    kind: Literal["level", "mode", "bytes", "url", "error"]
-    data: object  # 'level' carries a LEVEL_BINS-length float32 log spectrum
+    kind: Literal["level", "mode", "bytes", "url", "text", "error"]
+    # 'level' carries a LEVEL_BINS-length float32 log spectrum;
+    # 'text' carries (PayloadType, str) for non-URL payloads, which are never opened.
+    data: object
 
 
 class _Demod(Protocol):
@@ -126,8 +128,8 @@ class _Listener:
         self._fixed = False
         self._replay: deque[np.ndarray] = deque(maxlen=REPLAY_CHUNKS)
         self._last_active = clock()
-        self._last_url: str | None = None
-        self._last_url_t: float | None = None
+        self._last_msg: tuple[PayloadType, str] | None = None
+        self._last_msg_t: float | None = None
 
     def start(self, mode: Mode, fixed: bool) -> None:
         self._demod = self._make_demod(mode)
@@ -181,25 +183,32 @@ class _Listener:
             _log_rejected(data)
             return
         try:
-            url = security.validate(prefix.decode(frame.payload))
-        except (ValueError, security.InvalidURL) as exc:
+            message = payload_codec.decode(frame.ptype, frame.payload)
+        except ValueError as exc:
             log.warning("frame rejected: %s", exc)
             return
 
         # First copy of a burst pair wins; the identical second copy is ignored.
         now = self._clock()
+        key = (message.type, message.text)
         if (
-            url == self._last_url
-            and self._last_url_t is not None
-            and now - self._last_url_t < BURST_PAIR_WINDOW_S
+            key == self._last_msg
+            and self._last_msg_t is not None
+            and now - self._last_msg_t < BURST_PAIR_WINDOW_S
         ):
             log.debug("duplicate burst copy ignored")
             return
-        self._last_url, self._last_url_t = url, now
+        self._last_msg, self._last_msg_t = key, now
 
-        self._emit(Event("url", url))
+        if message.type is not PayloadType.URL:
+            # Never opened or acted on: only shown and logged.
+            log.info("decoded %s payload (not opened): %s", message.type.name, message.text)
+            self._emit(Event("text", (message.type, message.text)))
+            return
+
+        self._emit(Event("url", message.text))
         # Opener may block on the confirm dialog; keep the audio loop responsive.
-        await asyncio.to_thread(self._opener.maybe_open, url)
+        await asyncio.to_thread(self._opener.maybe_open, message.text)
 
 
 async def run(

@@ -24,8 +24,20 @@ def test_round_trip_empty_and_max_payload() -> None:
 
 
 def test_build_rejects_oversize_payload() -> None:
+    # v2 caps URL payloads at 256 bytes (previously 255 under v1).
     with pytest.raises(ValueError):
-        framing.build(b"x" * 256, Mode.SPECTRUM_ROM)
+        framing.build(b"x" * 257, Mode.SPECTRUM_ROM)
+    assert framing.parse(framing.build(b"x" * 256, Mode.SPECTRUM_ROM)) is not None
+
+
+def test_non_url_payload_limit_is_1024() -> None:
+    big = bytes(range(32, 127)) * 8
+    big = (big * 2)[:1024]
+    assert framing.parse(framing.build(big, Mode.SPECTRUM_TURBO, 1)) == Frame(
+        Mode.SPECTRUM_TURBO, big, 1
+    )
+    with pytest.raises(ValueError):
+        framing.build(b"x" * 1025, Mode.SPECTRUM_TURBO, 1)
 
 
 def test_round_trip_survives_light_corruption() -> None:
@@ -66,3 +78,46 @@ def test_unknown_mode_returns_none() -> None:
 
 def test_unrecoverable_input_returns_none() -> None:
     assert framing.parse(b"\x00" * 10) is None
+
+
+def _v1_core(payload: bytes, mode: Mode) -> bytes:
+    """Hand-built v1 frame: MAGIC | VERMODE(v1) | LEN(1) | PAYLOAD | CRC16."""
+    body = bytes([(1 << 4) | int(mode), len(payload)]) + payload
+    return fec.protect(framing.MAGIC + body + framing.crc16(body).to_bytes(2, "big"))
+
+
+@pytest.mark.parametrize("mode", list(Mode))
+def test_v1_frame_still_parses(mode: Mode) -> None:
+    assert framing.parse(_v1_core(PAYLOAD, mode)) == Frame(mode, PAYLOAD, 0)
+    full = bytes(range(255))
+    assert framing.parse(_v1_core(full, mode)) == Frame(mode, full, 0)
+
+
+def test_v2_header_layout() -> None:
+    plain = fec.recover(framing.build(b"abc", Mode.AFSK, 2))
+    assert plain is not None
+    assert plain[:2] == framing.MAGIC
+    assert plain[2] == (2 << 4) | int(Mode.AFSK)
+    assert plain[3] == 2  # TYPE
+    assert plain[4:6] == (3).to_bytes(2, "big")  # LEN, big-endian 16-bit
+    assert plain[6:9] == b"abc"
+    assert plain[9:11] == framing.crc16(plain[2:9]).to_bytes(2, "big")
+
+
+def test_unknown_payload_type_rejected() -> None:
+    with pytest.raises(ValueError):
+        framing.build(PAYLOAD, Mode.AFSK, 9)
+    body = bytes([(2 << 4) | int(Mode.AFSK), 9]) + len(PAYLOAD).to_bytes(2, "big") + PAYLOAD
+    core = framing.MAGIC + body + framing.crc16(body).to_bytes(2, "big")
+    assert framing.parse(fec.protect(core)) is None
+
+
+def test_unknown_version_rejected() -> None:
+    plain = bytearray(fec.recover(framing.build(PAYLOAD, Mode.AFSK)) or b"")
+    plain[2] = (3 << 4) | int(Mode.AFSK)
+    assert framing.parse(fec.protect(bytes(plain))) is None
+
+
+def test_v2_round_trip_keeps_type() -> None:
+    data = framing.build(b"WIFI:T:nopass;S:x;P:;;", Mode.SPECTRUM_HYPER, 2)
+    assert framing.parse(data) == Frame(Mode.SPECTRUM_HYPER, b"WIFI:T:nopass;S:x;P:;;", 2)

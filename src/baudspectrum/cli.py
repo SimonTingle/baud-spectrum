@@ -14,18 +14,25 @@ import click
 from baudspectrum import config as config_mod
 from baudspectrum import log as log_mod
 from baudspectrum.codec import framing
-from baudspectrum.codec.types import Mode
+from baudspectrum.codec import payload as payload_codec
+from baudspectrum.codec.payload import Payload
+from baudspectrum.codec.types import Mode, PayloadType
 from baudspectrum.config import Config
 from baudspectrum.install import autostart
 from baudspectrum.io import tape, wav
-from baudspectrum.modem import mode_from, transmit, url_payload
+from baudspectrum.modem import mode_from, transmit
 from baudspectrum.modem import sim as channel
-from baudspectrum.rx import security
 
 SAMPLE_RATE = 44100
 _MARKER_NAME = "autostart-installed"
 _SPEEDS = ("rom", "turbo", "hyper")
 _SPECTRUM_SPEEDS = frozenset({Mode.SPECTRUM_ROM, Mode.SPECTRUM_TURBO, Mode.SPECTRUM_HYPER})
+_PAYLOAD_TYPES = {
+    "url": PayloadType.URL,
+    "text": PayloadType.TEXT,
+    "wifi": PayloadType.WIFI,
+    "vcard": PayloadType.VCARD,
+}
 
 log = logging.getLogger("baudspectrum.cli")
 
@@ -49,7 +56,15 @@ def _speed_literal(speed: str) -> Literal["rom", "turbo", "hyper"]:
 
 
 @main.command()
-@click.argument("url")
+@click.argument("text")
+@click.option(
+    "--type",
+    "type_name",
+    type=click.Choice(list(_PAYLOAD_TYPES)),
+    default="url",
+    show_default=True,
+    help="Payload type. TEXT is UTF-8; WIFI is WIFI:T:..;S:..;P:..;; ; VCARD is vCard 3.0.",
+)
 @click.option(
     "--mode",
     "mode_name",
@@ -95,7 +110,8 @@ def _speed_literal(speed: str) -> Literal["rom", "turbo", "hyper"]:
     help="Simulate the tape channel: wow/flutter depth in percent.",
 )
 def encode(
-    url: str,
+    text: str,
+    type_name: str,
     mode_name: str | None,
     speed: str | None,
     out: Path | None,
@@ -107,7 +123,7 @@ def encode(
     sim_noise: float | None,
     sim_wow: float | None,
 ) -> None:
-    """Encode URL as audio."""
+    """Encode a URL (default) or another payload type as audio."""
     cfg = _load_config()
     if visual is not None:
         cfg = dataclasses.replace(cfg, visual=visual)
@@ -116,16 +132,17 @@ def encode(
     speed_name = speed or cfg.speed
     try:
         mode = mode_from(mode_name or cfg.mode, speed_name)
-        payload = url_payload(url)
-    except (ValueError, security.InvalidURL) as exc:
-        raise click.BadParameter(str(exc), param_hint="URL") from exc
+        ptype = _PAYLOAD_TYPES[type_name]
+        body = payload_codec.encode(Payload(ptype, text))
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="TEXT") from exc
 
     if export_fmt is not None and export_path is None:
         raise click.UsageError("--export requires --export-path")
     if export_fmt is not None and mode not in _SPECTRUM_SPEEDS:
         raise click.UsageError("tape export is only available for Spectrum modes")
 
-    x = transmit(payload, mode)
+    x = transmit(body, mode, ptype)
     if sim_noise is not None or sim_wow is not None:
         snr = sim_noise if sim_noise is not None else math.inf
         x = channel.degrade(x, snr_db=snr, wow_pct=sim_wow or 0.0, sr=SAMPLE_RATE)
@@ -134,7 +151,7 @@ def encode(
         wav.write(out, x, SAMPLE_RATE)
         click.echo(f"wrote {out} ({len(x) / SAMPLE_RATE:.2f} s)")
     if export_fmt is not None and export_path is not None:
-        frame = framing.build(payload, mode)
+        frame = framing.build(body, mode, ptype)
         tape.export(
             frame,
             cast(Literal["tap", "tzx", "cdt"], export_fmt),

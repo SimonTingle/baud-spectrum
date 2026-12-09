@@ -1,0 +1,735 @@
+/* baud-spectrum core: DSP + codec (protocol v1 decode, v2 encode/decode). No DOM access.
+ * UMD: globalThis.BS in browsers, module.exports under node. */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  root.BS = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
+'use strict';
+
+/* ---------- small helpers ---------- */
+// Python-style round(): half to even.
+function pyRound(x) {
+  const f = Math.floor(x), d = x - f;
+  if (d < 0.5) return f;
+  if (d > 0.5) return f + 1;
+  return f % 2 === 0 ? f : f + 1;
+}
+const concatBytes = parts => {
+  let n = 0; for (const p of parts) n += p.length;
+  const o = new Uint8Array(n); let k = 0;
+  for (const p of parts) { o.set(p, k); k += p.length; }
+  return o;
+};
+
+/* ---------- Reed-Solomon (GF(2^8), prim 0x11d, fcr=0, generator 2, 32 parity) ---------- */
+const EXP = new Uint8Array(512), LOG = new Uint8Array(256);
+(function () {
+  let x = 1;
+  for (let i = 0; i < 255; i++) { EXP[i] = x; LOG[x] = i; x <<= 1; if (x & 0x100) x ^= 0x11d; }
+  for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255];
+})();
+const gmul = (a, b) => (a === 0 || b === 0) ? 0 : EXP[LOG[a] + LOG[b]];
+const gdiv = (a, b) => a === 0 ? 0 : EXP[(LOG[a] + 255 - LOG[b]) % 255];
+const NSYM = 32;
+const RS_GEN = (function () { // highest degree first, monic
+  let g = [1];
+  for (let i = 0; i < NSYM; i++) {
+    const n = new Array(g.length + 1).fill(0);
+    for (let j = 0; j < g.length; j++) { n[j] ^= g[j]; n[j + 1] ^= gmul(g[j], EXP[i]); }
+    g = n;
+  }
+  return g;
+})();
+
+function rsEncodeChunk(msg) {
+  const par = new Uint8Array(NSYM);
+  for (let i = 0; i < msg.length; i++) {
+    const fb = msg[i] ^ par[0];
+    for (let j = 0; j < NSYM - 1; j++) par[j] = par[j + 1] ^ gmul(RS_GEN[j + 1], fb);
+    par[NSYM - 1] = gmul(RS_GEN[NSYM], fb);
+  }
+  return concatBytes([msg, par]);
+}
+function rsProtect(bytes) {
+  const parts = [], k = 255 - NSYM;
+  for (let off = 0; off < bytes.length; off += k) parts.push(rsEncodeChunk(bytes.slice(off, off + k)));
+  return concatBytes(parts);
+}
+
+function rsDecodeChunk(r) {
+  const n = r.length;
+  if (n <= NSYM || n > 255) return null;
+  const S = new Array(NSYM).fill(0);
+  let bad = false;
+  for (let j = 0; j < NSYM; j++) {
+    let s = 0;
+    for (let i = 0; i < n; i++) s = gmul(s, EXP[j]) ^ r[i];
+    S[j] = s; if (s) bad = true;
+  }
+  if (!bad) return r.slice(0, n - NSYM);
+  let C = [1], B = [1], L = 0, m = 1, b = 1;
+  for (let k = 0; k < NSYM; k++) {
+    let d = S[k];
+    for (let i = 1; i <= L; i++) d ^= gmul(C[i] || 0, S[k - i]);
+    if (d === 0) { m++; continue; }
+    const T = C.slice();
+    const coef = gdiv(d, b);
+    while (C.length < B.length + m) C.push(0);
+    for (let i = 0; i < B.length; i++) C[i + m] ^= gmul(coef, B[i]);
+    if (2 * L <= k) { L = k + 1 - L; B = T; b = d; m = 1; } else m++;
+  }
+  while (C.length && C[C.length - 1] === 0) C.pop();
+  if (C.length - 1 !== L || L > NSYM / 2) return null;
+  const omega = [];
+  for (let k = 0; k < NSYM; k++) {
+    let v = 0;
+    for (let i = 0; i <= k && i < C.length; i++) v ^= gmul(S[k - i], C[i]);
+    omega.push(v);
+  }
+  const out = Uint8Array.from(r);
+  let found = 0;
+  for (let p = 0; p < n; p++) {
+    const xi = EXP[(255 - p) % 255];
+    let lv = 0, xp = 1;
+    for (let i = 0; i < C.length; i++) { lv ^= gmul(C[i], xp); xp = gmul(xp, xi); }
+    if (lv !== 0) continue;
+    let ov = 0; xp = 1;
+    for (let i = 0; i < omega.length; i++) { ov ^= gmul(omega[i], xp); xp = gmul(xp, xi); }
+    let dv = 0; xp = 1;
+    for (let i = 1; i < C.length; i += 2) { dv ^= gmul(C[i], xp); xp = gmul(xp, gmul(xi, xi)); }
+    if (dv === 0) return null;
+    out[n - 1 - p] ^= gmul(EXP[p], gdiv(ov, dv));
+    found++;
+  }
+  if (found !== L) return null;
+  for (let j = 0; j < NSYM; j++) {
+    let s = 0;
+    for (let i = 0; i < n; i++) s = gmul(s, EXP[j]) ^ out[i];
+    if (s) return null;
+  }
+  return out.slice(0, n - NSYM);
+}
+function rsRecover(bytes) {
+  const parts = [];
+  for (let off = 0; off < bytes.length; off += 255) {
+    const d = rsDecodeChunk(bytes.slice(off, off + 255));
+    if (!d) return null;
+    parts.push(d);
+  }
+  return concatBytes(parts);
+}
+
+/* ---------- Frame (v1 parse, v2 build+parse) ---------- */
+const MODES = { rom: 0, turbo: 1, hyper: 2, afsk: 3, ultrasonic: 4 };
+const MODE_NAMES = ['rom', 'turbo', 'hyper', 'afsk', 'ultrasonic'];
+const TYPES = { url: 0, text: 1, wifi: 2, vcard: 3 };
+const TYPE_NAMES = ['url', 'text', 'wifi', 'vcard'];
+const MAX_URL = 256, MAX_OTHER = 1024;
+const maxPayload = t => t === 0 ? MAX_URL : MAX_OTHER;
+
+function crc16(b) {
+  let crc = 0xFFFF;
+  for (let i = 0; i < b.length; i++) {
+    crc ^= b[i] << 8;
+    for (let k = 0; k < 8; k++) crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF;
+  }
+  return crc;
+}
+
+function buildFrame(payload, mode, ptype) {
+  ptype = ptype || 0;
+  if (!(ptype in TYPE_NAMES)) throw new Error('unknown payload type');
+  if (payload.length > maxPayload(ptype)) throw new Error('payload too long: ' + payload.length + ' > ' + maxPayload(ptype));
+  const body = concatBytes([Uint8Array.of((2 << 4) | mode, ptype, payload.length >> 8, payload.length & 255), payload]);
+  const crc = crc16(body);
+  return rsProtect(concatBytes([Uint8Array.of(0x42, 0x53), body, Uint8Array.of(crc >> 8, crc & 255)]));
+}
+
+function parseFrame(data) {
+  const core = rsRecover(data);
+  if (!core || core.length < 6 || core[0] !== 0x42 || core[1] !== 0x53) return null;
+  const vm = core[2], ver = vm >> 4, mode = vm & 15;
+  if (mode > 4) return null;
+  let ptype, len, hdr;
+  if (ver === 1) { ptype = 0; len = core[3]; hdr = 4; }
+  else if (ver === 2) {
+    if (core.length < 8) return null;
+    ptype = core[3]; if (ptype > 3) return null;
+    len = (core[4] << 8) | core[5]; hdr = 6;
+  } else return null;
+  if (core.length !== hdr + len + 2) return null;
+  const crc = (core[core.length - 2] << 8) | core[core.length - 1];
+  if (crc16(core.slice(2, core.length - 2)) !== crc) return null;
+  return { mode, ptype, version: ver, payload: core.slice(hdr, hdr + len) };
+}
+
+/* ---------- Prefix table / URL ---------- */
+const PREFIXES = {
+  0x80: 'https://www.', 0x81: 'https://', 0x82: 'http://www.', 0x83: 'http://',
+  0x84: '.com/', 0x85: '.com', 0x86: '.org/', 0x87: '.org', 0x88: '.net/', 0x89: '.net',
+  0x8A: '.co.uk/', 0x8B: '.co.uk', 0x8C: '.io/', 0x8D: '.io',
+  0x8E: 'youtube.com/watch?v=', 0x8F: 'github.com/', 0x90: 'index.html', 0x91: '?utm_source='
+};
+const ENC_TABLE = Object.keys(PREFIXES).map(k => [+k, PREFIXES[k]]).sort((a, b) => b[1].length - a[1].length);
+function prefixDecode(b) {
+  let s = '';
+  for (const c of b) {
+    if (c >= 0x20 && c <= 0x7E) s += String.fromCharCode(c);
+    else if (PREFIXES[c] !== undefined) s += PREFIXES[c];
+    else throw new Error('bad payload byte 0x' + c.toString(16));
+  }
+  return s;
+}
+function prefixEncode(url) {
+  const out = []; let i = 0;
+  while (i < url.length) {
+    let hit = false;
+    for (const [code, text] of ENC_TABLE) if (url.startsWith(text, i)) { out.push(code); i += text.length; hit = true; break; }
+    if (hit) continue;
+    const o = url.charCodeAt(i);
+    if (o < 0x20 || o > 0x7E) throw new Error('cannot encode character at index ' + i);
+    out.push(o); i++;
+  }
+  return Uint8Array.from(out);
+}
+
+const SAFE_CH = "/?:@!$&'()*+,;=%";
+function quotePart(s) {
+  s = s.replace(/%(?![0-9A-Fa-f]{2})/g, '%25');
+  let o = '';
+  for (const ch of s) {
+    if (/[A-Za-z0-9_.\-~]/.test(ch) || SAFE_CH.includes(ch)) o += ch;
+    else for (const b of new TextEncoder().encode(ch)) o += '%' + b.toString(16).toUpperCase().padStart(2, '0');
+  }
+  return o;
+}
+// Mirrors baudspectrum.rx.security.validate (returns sanitised ASCII URL or throws).
+function validateUrl(u) {
+  if (typeof u !== 'string') throw new Error('URL must be a string');
+  const junk = ch => /[\s\p{C}]/u.test(ch);
+  const chars = Array.from(u);
+  let a = 0, z = chars.length;
+  while (a < z && junk(chars[a])) a++;
+  while (z > a && junk(chars[z - 1])) z--;
+  const text = chars.slice(a, z).join('');
+  if (!text) throw new Error('empty URL');
+  if (/\p{C}/u.test(text)) throw new Error('control characters not allowed');
+  const m = /^([A-Za-z][A-Za-z0-9+.\-]*):\/\/([^\/?#]*)([^?#]*)(?:\?([^#]*))?(?:#(.*))?$/s.exec(text);
+  if (!m) throw new Error('only http and https URLs are allowed');
+  const scheme = m[1].toLowerCase();
+  if (scheme !== 'http' && scheme !== 'https') throw new Error('only http and https URLs are allowed');
+  const netloc = m[2];
+  if (netloc.includes('@')) throw new Error('userinfo not allowed');
+  const pm = /^(.*?)(?::(\d*))?$/.exec(netloc);
+  let host = pm[1], port = pm[2];
+  if (!host) throw new Error('missing host');
+  if (port !== undefined && port !== '' && +port > 65535) throw new Error('invalid port');
+  try { host = new URL('http://' + host).hostname; } catch (e) { throw new Error('invalid host'); }
+  if (!host.split('.').every(l => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l))) throw new Error('invalid host');
+  let out = scheme + '://' + host;
+  if (port) out += ':' + (+port);
+  out += quotePart(m[3]);
+  if (m[4]) out += '?' + quotePart(m[4]);
+  if (m[5]) out += '#' + quotePart(m[5]);
+  if (out.length > 256) throw new Error('URL longer than 256 characters');
+  return out;
+}
+
+/* ---------- Typed payloads ---------- */
+const stripControl = s => Array.from(s).filter(ch => ch === '\n' || ch === '\t' || !/\p{C}/u.test(ch)).join('');
+const hasBadControl = s => Array.from(s).some(ch => ch !== '\n' && ch !== '\t' && /\p{C}/u.test(ch));
+const utf8 = s => new TextEncoder().encode(s);
+
+function splitUnescaped(body) {
+  const f = []; let cur = '', i = 0;
+  while (i < body.length) {
+    const ch = body[i];
+    if (ch === '\\') { cur += body.slice(i, i + 2); i += 2; continue; }
+    if (ch === ';') { f.push(cur); cur = ''; } else cur += ch;
+    i++;
+  }
+  f.push(cur);
+  return f;
+}
+function unescapeWifi(v) {
+  let o = '';
+  for (let i = 0; i < v.length; i++) {
+    if (v[i] === '\\') {
+      if (i + 1 >= v.length || !'\;,:"'.includes(v[i + 1])) throw new Error('invalid escape in WIFI field');
+      o += v[i + 1]; i++;
+    } else o += v[i];
+  }
+  return o;
+}
+function checkWifi(text) {
+  if (!(text.startsWith('WIFI:') && text.endsWith(';;'))) throw new Error('WIFI payload must be WIFI:T:<auth>;S:<ssid>;P:<pass>;;');
+  const f = splitUnescaped(text.slice(5, -2));
+  if (f.length !== 3 || !f.every((x, i) => x.startsWith('TSP'[i] + ':'))) throw new Error('WIFI payload must have fields T, S, P in that order');
+  const [auth, ssid, password] = f.map(x => unescapeWifi(x.slice(2)));
+  if (!['WPA', 'WEP', 'nopass'].includes(auth)) throw new Error('unknown WIFI auth type');
+  if (!ssid || utf8(ssid).length > 32) throw new Error('WIFI SSID must be 1-32 bytes');
+  if (auth !== 'nopass' && !password) throw new Error('WIFI password is required unless T:nopass');
+  return { auth, ssid, password };
+}
+const VCARD_PROPS = ['FN', 'TEL', 'EMAIL', 'ORG', 'URL', 'NOTE'];
+function checkVcard(text) {
+  const lines = text.split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  if (lines.length < 4 || lines[0] !== 'BEGIN:VCARD' || lines[1] !== 'VERSION:3.0') throw new Error('VCARD must start with BEGIN:VCARD and VERSION:3.0');
+  if (lines[lines.length - 1] !== 'END:VCARD') throw new Error('VCARD must end with END:VCARD');
+  const fields = [];
+  for (const line of lines.slice(2, -1)) {
+    const m = /^([A-Z]+)((?:;[A-Z]+=[A-Za-z0-9._,-]+)*):(.+)$/.exec(line);
+    if (!m || !VCARD_PROPS.includes(m[1])) throw new Error('VCARD property not allowed: ' + line.slice(0, 32));
+    fields.push({ name: m[1], params: m[2], value: m[3] });
+  }
+  if (!fields.some(f => f.name === 'FN')) throw new Error('VCARD requires an FN line');
+  return fields;
+}
+const typeId = t => typeof t === 'number' ? t : TYPES[String(t).toLowerCase()];
+
+/** Payload bytes for (type, text); throws on invalid input. */
+function encodePayload(type, text) {
+  const t = typeId(type);
+  if (!(t in TYPE_NAMES)) throw new Error('unknown payload type: ' + type);
+  if (t === 0) {
+    const p = prefixEncode(validateUrl(text));
+    if (p.length > MAX_URL) throw new Error('URL too long after encoding');
+    return p;
+  }
+  text = stripControl(text);
+  if (t === 2) checkWifi(text);
+  else if (t === 3) checkVcard(text);
+  const d = utf8(text);
+  if (d.length > MAX_OTHER) throw new Error('payload too long: ' + d.length + ' > ' + MAX_OTHER + ' bytes');
+  return d;
+}
+
+/** r = decodeBuffer result -> {type, text, fields?}; throws on invalid payload. */
+function decodeMessage(r) {
+  const t = r.ptype | 0;
+  if (!(t in TYPE_NAMES)) throw new Error('unknown payload type');
+  if (t === 0) return { type: 'url', text: validateUrl(prefixDecode(r.payload)) };
+  if (r.payload.length > MAX_OTHER) throw new Error('payload too long');
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(r.payload);
+  if (hasBadControl(text)) throw new Error('control characters not allowed in payload');
+  if (t === 1) return { type: 'text', text };
+  if (t === 2) return { type: 'wifi', text, fields: checkWifi(text) };
+  return { type: 'vcard', text, fields: checkVcard(text) };
+}
+
+/* ---------- Filters ---------- */
+function biquad(x, type, f, q, sr) {
+  const w0 = 2 * Math.PI * Math.min(f, sr * 0.45) / sr, c = Math.cos(w0), al = Math.sin(w0) / (2 * q);
+  let b0, b1, b2;
+  if (type === 'lp') { b0 = (1 - c) / 2; b1 = 1 - c; b2 = b0; } else { b0 = (1 + c) / 2; b1 = -(1 + c); b2 = b0; }
+  const a0 = 1 + al, a1 = -2 * c / a0, a2 = (1 - al) / a0;
+  b0 /= a0; b1 /= a0; b2 /= a0;
+  const y = new Float32Array(x.length);
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+  for (let i = 0; i < x.length; i++) {
+    const xi = x[i], v = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1; x1 = xi; y2 = y1; y1 = v; y[i] = v;
+  }
+  return y;
+}
+const lp2 = (x, f, sr) => biquad(x, 'lp', f, 0.7071067811865476, sr);
+const lp4 = (x, f, sr) => biquad(biquad(x, 'lp', f, 0.5411961, sr), 'lp', f, 1.3065630, sr);
+const hp4 = (x, f, sr) => biquad(biquad(x, 'hp', f, 0.5411961, sr), 'hp', f, 1.3065630, sr);
+const bandpass = (x, lo, hi, sr) => lp4(hp4(x, lo, sr), Math.min(hi, 0.45 * sr), sr);
+
+// Block-wise peak-following AGC (port of modem/agc.py)
+function agc(x, sr, target) {
+  target = target || 0.5;
+  const B = 32, n = x.length, y = new Float32Array(n);
+  const aAtt = 1 - Math.exp(-B / (0.01 * sr)), aRel = 1 - Math.exp(-B / (0.5 * sr));
+  let env = 0;
+  for (let s = 0; s < n; s += B) {
+    const e = Math.min(n, s + B);
+    let p = 0; for (let i = s; i < e; i++) { const a = Math.abs(x[i]); if (a > p) p = a; }
+    env += (p - env) * (p > env ? aAtt : aRel);
+    const g = target / Math.max(env, p, 1e-3);
+    for (let i = s; i < e; i++) y[i] = x[i] * g;
+  }
+  return y;
+}
+
+// Hysteresis zero-crossing times (sub-sample), as modem/spectrum.py
+function crossings(x, h) {
+  const t = []; let state = 0, cand = -1;
+  for (let i = 1; i < x.length; i++) {
+    const a = x[i - 1], b = x[i];
+    if ((a > 0) !== (b > 0)) cand = i - 1 + a / (a - b + 1e-30);
+    if (state !== 1 && b > h) { if (state !== 0 && cand >= 0) t.push(cand); state = 1; }
+    else if (state !== -1 && b < -h) { if (state !== 0 && cand >= 0) t.push(cand); state = -1; }
+  }
+  return t;
+}
+
+/* ---------- Spectrum modem ---------- */
+const TCLK = 3.5e6, PILOT_T = 2168, SYNC1_T = 667, SYNC2_T = 735, BIT0_T = 855, BIT1_T = 1710, END_T = 945;
+const SPEED = { rom: 1, turbo: 2, hyper: 3 };
+const BAND_HZ = [4000, 8000, 12000], WIDE_HZ = 16000, LOW_HZ = 100;
+
+function spectrumModulate(frame, speed, sr) {
+  const k = sr / TCLK / SPEED[speed], pilot = PILOT_T * k;
+  const nPilot = Math.max(1, pyRound(0.5 * sr / pilot));
+  const halves = [];
+  for (let i = 0; i < nPilot; i++) halves.push(pilot);
+  halves.push(SYNC1_T * k, SYNC2_T * k);
+  for (const byte of frame) for (let b = 7; b >= 0; b--) { const h = (byte >> b & 1 ? BIT1_T : BIT0_T) * k; halves.push(h, h); }
+  halves.push(END_T * k);
+  const edges = new Float64Array(halves.length); let acc = 0;
+  for (let i = 0; i < halves.length; i++) { acc += halves[i]; edges[i] = acc; }
+  const nWave = Math.ceil(acc), tail = pyRound(0.1 * sr);
+  const wave = new Float32Array(nWave + tail);
+  let e = 0;
+  for (let i = 0; i < nWave; i++) { while (e < edges.length && edges[e] <= i) e++; wave[i] = (e % 2 === 0) ? 0.8 : -0.8; }
+  return lp2(wave, Math.min(12000, 0.45 * sr), sr);
+}
+
+function spectrumDemod(x, sr) { // x: bandpassed + AGC'd; returns raw frame byte arrays
+  const t = crossings(x, 0.05), frames = [], sil = 0.005 * sr;
+  let state = 0, count = 0, mean = 0, pend = null, bits = [], ref0 = 0;
+  const reset = () => { state = 0; count = 0; mean = 0; pend = null; bits = []; ref0 = 0; };
+  const finish = () => {
+    const nb = bits.length >> 3;
+    if (nb * 8 >= 32) {
+      const o = new Uint8Array(nb);
+      for (let i = 0; i < nb; i++) { let v = 0; for (let k = 0; k < 8; k++) v = (v << 1) | bits[i * 8 + k]; o[i] = v; }
+      frames.push(o);
+    }
+    reset();
+  };
+  for (let i = 1; i < t.length; i++) {
+    const d = t[i] - t[i - 1];
+    if (d > sil) { if (state === 2) finish(); reset(); continue; }
+    if (state === 0) {
+      if (count === 0) { mean = d; count = 1; }
+      else if (Math.abs(d - mean) < 0.25 * mean) { count++; mean += (d - mean) / Math.min(count, 64); }
+      else if (count >= 200 && d < 0.55 * mean) state = 1;
+      else { mean = d; count = 1; }
+    } else if (state === 1) { state = 2; ref0 = mean * BIT0_T / PILOT_T; }
+    else {
+      const r = ref0;
+      if (!(0.45 * r <= d && d <= 2.7 * r)) { finish(); continue; }
+      if (pend === null) { pend = d; continue; }
+      const s = pend + d; pend = null;
+      const bit = s > 3.0 * r ? 1 : 0;
+      bits.push(bit);
+      ref0 = r + 0.05 * (s / (bit ? 4.0 : 2.0) - r);
+    }
+  }
+  if (state === 2) finish();
+  return frames;
+}
+
+/* ---------- FSK modem (AFSK + ultrasonic) ---------- */
+const SYNC = [0x2D, 0xD4];
+const AFSK = { mark: 1200, space: 2200, baud: 1200 };
+const ULTRA = { mark: 18000, space: 19500, baud: 600 };
+
+function fskModulate(frame, sr, p) {
+  const bits = [];
+  for (const byte of [...SYNC, ...frame]) { bits.push(0); for (let i = 0; i < 8; i++) bits.push((byte >> i) & 1); bits.push(1); }
+  const sps = sr / p.baud, nP = pyRound(0.5 * sr), nT = pyRound(0.1 * sr);
+  const edges = new Array(bits.length + 1);
+  for (let i = 0; i <= bits.length; i++) edges[i] = pyRound(i * sps);
+  const out = new Float32Array(nP + edges[bits.length] + nT);
+  let cum = 0, o = 0;
+  const put = f => { cum += f; out[o++] = 0.8 * Math.sin(2 * Math.PI * cum / sr); };
+  for (let i = 0; i < nP; i++) put(p.mark);
+  for (let b = 0; b < bits.length; b++) { const f = bits[b] ? p.mark : p.space, n = edges[b + 1] - edges[b]; for (let i = 0; i < n; i++) put(f); }
+  for (let i = 0; i < nT; i++) put(p.mark);
+  return out;
+}
+
+function afskMetrics(x, sr, p) {
+  const n = x.length, win = Math.max(2, pyRound(sr / p.baud));
+  const sums = f => {
+    const c = new Float64Array(n + 1), s = new Float64Array(n + 1), w = f / sr;
+    for (let i = 0; i < n; i++) {
+      const ph = 2 * Math.PI * ((i * w) % 1.0);
+      c[i + 1] = c[i] + x[i] * Math.cos(ph); s[i + 1] = s[i] + x[i] * Math.sin(ph);
+    }
+    const e = new Float64Array(n);
+    for (let i = 0; i < n; i++) { const j = Math.max(0, i + 1 - win), a = c[i + 1] - c[j], b = s[i + 1] - s[j]; e[i] = a * a + b * b; }
+    return e;
+  };
+  const em = sums(p.mark), es = sums(p.space), d = new Float64Array(n), e = new Float64Array(n);
+  for (let i = 0; i < n; i++) { d[i] = em[i] - es[i]; e[i] = Math.max(em[i], es[i]); }
+  return { d, e };
+}
+
+// Frequency-discriminator front end (port of modem/ultrasonic.py Demod._metrics)
+function ultraMetrics(x, sr, p) {
+  const n = x.length, win = Math.max(2, pyRound(sr / p.baud)), TAPS = 41;
+  const centre = 0.5 * (p.mark + p.space);
+  const taps = new Float64Array(TAPS); let ts = 0;
+  for (let i = 0; i < TAPS; i++) {
+    const k = i - (TAPS - 1) / 2, a = Math.PI * 2 * 2200 / sr * k;
+    taps[i] = (k === 0 ? 1 : Math.sin(a) / a) * (0.54 - 0.46 * Math.cos(2 * Math.PI * i / (TAPS - 1)));
+    ts += taps[i];
+  }
+  for (let i = 0; i < TAPS; i++) taps[i] /= ts;
+  const mr = new Float64Array(n), mi = new Float64Array(n);
+  for (let i = 0; i < n; i++) { const ph = 2 * Math.PI * ((i * (centre / sr)) % 1.0); mr[i] = x[i] * Math.cos(ph); mi[i] = -x[i] * Math.sin(ph); }
+  const zr = new Float64Array(n), zi = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    let a = 0, b = 0; const kmax = Math.min(TAPS - 1, i);
+    for (let k = 0; k <= kmax; k++) { a += taps[k] * mr[i - k]; b += taps[k] * mi[i - k]; }
+    zr[i] = a; zi[i] = b;
+  }
+  const pr = new Float64Array(n + 1), pi = new Float64Array(n + 1), pe = new Float64Array(n + 1);
+  for (let i = 0; i < n; i++) { // prod = z[i]*conj(z[i-1]); z[-1] = 0
+    const ar = i ? zr[i - 1] : 0, ai = i ? zi[i - 1] : 0;
+    pr[i + 1] = pr[i] + zr[i] * ar + zi[i] * ai;
+    pi[i + 1] = pi[i] + zi[i] * ar - zr[i] * ai;
+    pe[i + 1] = pe[i] + zr[i] * zr[i] + zi[i] * zi[i];
+  }
+  const d = new Float64Array(n), energy = new Float64Array(n);
+  const alpha = 1 / (0.015 * sr), pdecay = Math.exp(-1 / (1.0 * sr));
+  let a = 1, peak = 0;
+  for (let i = 0; i < n; i++) {
+    const j = Math.max(0, i + 1 - win);
+    const f = Math.atan2(pi[i + 1] - pi[j], pr[i + 1] - pr[j]) * (sr / (2 * Math.PI));
+    const e = pe[i + 1] - pe[j];
+    energy[i] = e;
+    peak = e > peak * pdecay ? e : peak * pdecay;
+    const fAbs = centre + f, mid = centre * a;
+    d[i] = mid - fAbs;
+    if (e > 0.5 * peak) {
+      const est = fAbs / (fAbs < mid ? p.mark : p.space);
+      a += alpha * (est - a);
+      a = a < 0.96 ? 0.96 : a > 1.04 ? 1.04 : a;
+    } else if (e <= 0.1 * peak) a += alpha * (1 - a);
+  }
+  return { d, e: energy };
+}
+
+// Port of afsk.FSKDemod.feed over a whole buffer. m = {d, e} per-sample metrics.
+function fskDemod(m, sr, p, clockGain) {
+  const { d, e } = m, n = d.length;
+  const sps = sr / p.baud, lossN = Math.max(1, pyRound(0.010 * sr)), decay = Math.exp(-1 / sr), needMark = 16 * sps;
+  const frames = [];
+  let ref = 0, nocar = 0, prevMark = true;
+  let state = 0, markRun = 0, syncPos = 0, inFrame = false, buf = [], bit = 0, acc = 0, nextT = 0;
+  const reset = () => { state = 0; markRun = 0; syncPos = 0; inFrame = false; buf = []; bit = 0; acc = 0; nextT = 0; };
+  const end = () => { if (inFrame && buf.length) frames.push(Uint8Array.from(buf)); reset(); };
+  for (let i = 0; i < n; i++) {
+    const ei = e[i], rd = ref * decay;
+    ref = ei > rd ? ei : rd;
+    const car = ei > 0.1 * ref, isMark = d[i] > 0;
+    if (car) nocar = 0; else { nocar++; if (nocar === lossN) end(); }
+    if (clockGain && isMark !== prevMark && state === 1) {
+      const err = i - (nextT - sps / 2);
+      if (err > -sps / 2 && err < sps / 2) nextT += clockGain * err;
+    }
+    prevMark = isMark;
+    if (state === 0) {
+      if (!car) markRun = 0;
+      else if (isMark) markRun++;
+      else {
+        if (syncPos || inFrame || markRun >= needMark) { state = 1; bit = 0; acc = 0; nextT = i + sps / 2 - 1; }
+        markRun = 0;
+      }
+    } else if (i >= nextT) {
+      nextT += sps;
+      let ok = car;
+      if (ok) {
+        if (bit === 0) ok = !isMark;
+        else if (bit <= 8) acc |= (isMark ? 1 : 0) << (bit - 1);
+        else ok = isMark;
+      }
+      if (!ok) end();
+      else if (bit < 9) bit++;
+      else { // byte done
+        state = 0; markRun = 0;
+        if (inFrame) buf.push(acc);
+        else if (acc === SYNC[syncPos]) { syncPos++; if (syncPos === SYNC.length) inFrame = true; }
+        else syncPos = 0;
+      }
+    }
+  }
+  end();
+  return frames;
+}
+
+/* ---------- Pilot-based mode detection (port of modem/detect.py) ---------- */
+function fftPow(re, im) { // in-place radix-2
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const a = i + k, b = a + len / 2;
+        const tr = re[b] * cr - im[b] * ci, ti = re[b] * ci + im[b] * cr;
+        re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+        const nr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = nr;
+      }
+    }
+  }
+}
+const pilotHz = f => TCLK * f / (2 * PILOT_T);
+const CANDIDATES = [[pilotHz(1), 'rom'], [pilotHz(2), 'turbo'], [pilotHz(3), 'hyper'], [1200, 'afsk'], [18000, 'ultrasonic'], [19500, 'ultrasonic']];
+function detectMode(x, sr) {
+  const win = pyRound(0.3 * sr), hop = pyRound(0.05 * sr);
+  let N = 1; while (N < win) N <<= 1;
+  const re = new Float64Array(N), im = new Float64Array(N), han = new Float64Array(win);
+  for (let i = 0; i < win; i++) han[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (win - 1));
+  const lim = Math.min(x.length, 10 * sr);
+  for (let s = 0; s + win <= lim; s += hop) {
+    let mean = 0; for (let i = 0; i < win; i++) mean += x[s + i]; mean /= win;
+    let ss = 0; for (let i = 0; i < win; i++) { const v = x[s + i] - mean; ss += v * v; }
+    if (Math.sqrt(ss / win) < 1e-3) continue;
+    for (let i = 0; i < N; i++) { re[i] = i < win ? (x[s + i] - mean) * han[i] : 0; im[i] = 0; }
+    fftPow(re, im);
+    const half = N >> 1, pw = new Float64Array(half + 1), df = sr / N;
+    let tot = 0, pk = 0;
+    for (let i = 0; i <= half; i++) { pw[i] = i * df < 300 ? 0 : re[i] * re[i] + im[i] * im[i]; tot += pw[i]; if (pw[i] > pw[pk]) pk = i; }
+    if (tot <= 0) continue;
+    const f = pk * df; let near = 0;
+    for (let i = 0; i <= half; i++) if (Math.abs(i * df - f) <= 0.04 * f) near += pw[i];
+    if (near / tot < 0.3) continue;
+    for (const [c, m] of CANDIDATES) if (Math.abs(f - c) <= 0.04 * c) return m;
+  }
+  return null;
+}
+
+/* ---------- Offline decode of a whole recording ---------- */
+function decodeBuffer(x, sr, log) {
+  log = log || function () {};
+  if (!(x instanceof Float32Array)) x = Float32Array.from(x);
+  if (x.length < sr * 0.3) return null;
+  const det = detectMode(x, sr);
+  log('detect: ' + (det || 'unknown, trying all'));
+  const cache = {};
+  const bpAgc = hi => cache[hi] || (cache[hi] = agc(bandpass(x, LOW_HZ, hi, sr), sr));
+  let spectrumPlans;
+  const matched = det && SPEED[det] ? BAND_HZ[SPEED[det] - 1] : null;
+  if (matched) spectrumPlans = [matched, WIDE_HZ, ...BAND_HZ.filter(b => b !== matched)];
+  else spectrumPlans = [WIDE_HZ, 8000, 12000, 4000];
+  const plans = spectrumPlans.map(hi => ['spectrum', hi]);
+  const rest = [['afsk'], ['ultrasonic']];
+  if (det === 'afsk') rest.reverse();
+  if (det === 'afsk' || det === 'ultrasonic') {
+    const first = rest.find(r => r[0] === det);
+    plans.unshift(first);
+    plans.push(...rest.filter(r => r !== first));
+  } else plans.push(...rest);
+  for (const [kind, hi] of plans) {
+    let frames;
+    if (kind === 'spectrum') frames = spectrumDemod(bpAgc(hi), sr);
+    else if (kind === 'afsk') frames = fskDemod(afskMetrics(x, sr, AFSK), sr, AFSK, 0);
+    else frames = fskDemod(ultraMetrics(x, sr, ULTRA), sr, ULTRA, 0.2);
+    log(kind + (hi ? '/' + hi : '') + ': ' + frames.length + ' candidate burst(s)');
+    for (const f of frames) {
+      const fr = parseFrame(f);
+      if (!fr) { log('  burst of ' + f.length + ' bytes failed RS/magic/CRC'); continue; }
+      return { kind, mode: fr.mode, modeName: MODE_NAMES[fr.mode], ptype: fr.ptype, version: fr.version, payload: fr.payload };
+    }
+  }
+  return null;
+}
+
+/* ---------- Encode ---------- */
+function resolveMode(name) {
+  if (typeof name === 'number') return name;
+  name = String(name || 'turbo').toLowerCase().replace(/^spectrum[-_ ]?/, '');
+  if (name === 'spectrum' || name === '') name = 'turbo';
+  if (!(name in MODES)) throw new Error('unknown mode: ' + name);
+  return MODES[name];
+}
+function encodeMessage(type, text, modeName, sr) {
+  sr = sr || 44100;
+  const mode = resolveMode(modeName), t = typeId(type);
+  const frame = buildFrame(encodePayload(t, text), mode, t);
+  let burst;
+  if (mode <= 2) burst = spectrumModulate(frame, MODE_NAMES[mode], sr);
+  else burst = fskModulate(frame, sr, mode === 3 ? AFSK : ULTRA);
+  const gap = pyRound(0.2 * sr), out = new Float32Array(burst.length * 2 + gap);
+  out.set(burst); out.set(burst, burst.length + gap);
+  return out;
+}
+
+function toWav(x, sr) {
+  const n = x.length, out = new Uint8Array(44 + n * 2), v = new DataView(out.buffer);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) out[o + i] = s.charCodeAt(i); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) { const s = Math.max(-1, Math.min(1, x[i])); v.setInt16(44 + i * 2, Math.round(s < 0 ? s * 32768 : s * 32767), true); }
+  return out;
+}
+
+/* ---------- Incremental decoder for live audio ---------- */
+class StreamDecoder {
+  constructor(sr, onMessage, onState) {
+    this.sr = sr; this.onMessage = onMessage || function () {}; this.onState = onState || function () {};
+    this.reset();
+  }
+  reset() {
+    this.pre = []; this.seg = null; this.len = 0; this.floor = null; this.t = 0;
+    this.lastActive = 0; this.lastTry = 0; this.recent = new Map();
+  }
+  feed(chunk) {
+    const sr = this.sr;
+    let s = 0; for (let i = 0; i < chunk.length; i++) s += chunk[i] * chunk[i];
+    const r = Math.sqrt(s / chunk.length);
+    if (this.floor === null) this.floor = r;
+    const active = r > Math.max(0.004, this.floor * 4);
+    this.t += chunk.length / sr;
+    const copy = Float32Array.from(chunk);
+    if (!this.seg) {
+      if (r < this.floor) this.floor = r; else this.floor += (r - this.floor) * 0.002;
+      this.pre.push(copy); if (this.pre.length > Math.ceil(0.3 * sr / chunk.length)) this.pre.shift();
+      if (active) {
+        this.seg = this.pre.slice(); this.len = this.seg.reduce((a, c) => a + c.length, 0);
+        this.pre = []; this.lastActive = this.t; this.lastTry = 0; this.onState(true);
+      }
+      return r;
+    }
+    this.seg.push(copy); this.len += copy.length;
+    if (active) { this.lastActive = this.t; return r; }
+    const quiet = this.t - this.lastActive;
+    if (quiet >= 0.25 && this.lastTry < this.lastActive) { this.lastTry = this.t; this._attempt(); }
+    if (this.seg && (quiet > 3 || this.len > 60 * sr)) this._drop();
+    return r;
+  }
+  flush() { if (this.seg) { this._attempt(); this._drop(); } }
+  _drop() { this.seg = null; this.len = 0; this.pre = []; this.onState(false); }
+  _audio() {
+    const out = new Float32Array(this.len); let o = 0;
+    for (const c of this.seg) { out.set(c, o); o += c.length; }
+    return out;
+  }
+  _attempt() {
+    const audio = this._audio(), dur = audio.length / this.sr;
+    const res = decodeBuffer(audio, this.sr);
+    if (!res) return;
+    const key = res.mode + ':' + res.ptype + ':' + Array.from(res.payload).join(',');
+    const until = this.recent.get(key);
+    this._drop();
+    if (until !== undefined && this.t < until) { this.recent.set(key, this.t + 2 + dur); return; }
+    this.recent.set(key, this.t + 2 + dur);
+    for (const [k, v] of this.recent) if (v < this.t) this.recent.delete(k);
+    let msg = null;
+    try { msg = decodeMessage(res); } catch (e) { return; }
+    this.onMessage(msg, res);
+  }
+}
+
+return { crc16, rsProtect, rsRecover, buildFrame, parseFrame, prefixEncode, prefixDecode, validateUrl,
+  encodePayload, decodeMessage, decodeBuffer, encodeMessage, toWav, StreamDecoder,
+  spectrumModulate, spectrumDemod, fskModulate, bandpass, agc, lp2, crossings, detectMode, pyRound,
+  MODES, MODE_NAMES, TYPES };
+});

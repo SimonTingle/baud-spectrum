@@ -1,0 +1,186 @@
+// Browser tests for web/ (Playwright + Chromium with a fake microphone).
+// Run: node tests_web/test_web.mjs
+// Each decode case launches its own browser, because the fake-capture WAV is a launch flag.
+import { createRequire } from 'node:module';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
+const { chromium } = require('playwright');
+const BS = require('../web/core.js');
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const webDir = path.resolve(here, '..', 'web');
+const outDir = path.join(here, 'out');
+const SR = 44100;
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
+  '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml' };
+
+const CASES = [
+  { type: 'url', text: 'https://www.simontingle.com', expect: 'https://www.simontingle.com' },
+  { type: 'text', text: 'hello tape', expect: 'hello tape' },
+  { type: 'wifi', text: 'WIFI:T:WPA;S:TESTNET;P:hunter2;;', expect: 'TESTNET' },
+  { type: 'vcard', text: 'BEGIN:VCARD\nVERSION:3.0\nFN:ADA LOVELACE\nEND:VCARD', expect: 'ADA LOVELACE' }
+];
+
+const failures = [];
+function check(cond, msg) {
+  if (cond) console.log('  ok   ' + msg);
+  else { console.log('  FAIL ' + msg); failures.push(msg); }
+}
+
+// Tiny static server for web/, bound to a free port on loopback.
+function serve() {
+  const server = http.createServer((req, res) => {
+    const urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+    if (urlPath === '/favicon.ico') { res.writeHead(204).end(); return; }
+    let file = path.join(webDir, urlPath === '/' ? 'index.html' : urlPath);
+    if (!file.startsWith(webDir + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+      res.writeHead(404).end('not found'); return;
+    }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
+    fs.createReadStream(file).pipe(res);
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
+}
+
+function generateWavs(dir) {
+  const files = {};
+  for (const c of CASES) {
+    const samples = BS.encodeMessage(c.type, c.text, 'turbo', SR);
+    const file = path.join(dir, c.type + '.wav');
+    fs.writeFileSync(file, BS.toWav(samples, SR));
+    files[c.type] = file;
+  }
+  return files;
+}
+
+// Shared per-page wiring: errors, blocked popups, and no outside network.
+async function instrument(context, origin, errors) {
+  await context.addInitScript(() => {
+    window.__opened = [];
+    window.open = (u) => { window.__opened.push(String(u)); return null; };
+  });
+  await context.route('**/*', (route) => {
+    const u = new URL(route.request().url());
+    if (u.origin === origin || u.protocol === 'data:' || u.protocol === 'blob:') route.continue();
+    else { errors.push('blocked outside request: ' + u.href); route.abort(); }
+  });
+}
+
+function attachErrorCollectors(page, errors) {
+  page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
+}
+
+async function skipBoot(page) {
+  await page.click('#boot').catch(() => {});
+  await page.waitForFunction(() => document.body.dataset.boot === 'off', null, { timeout: 5000 });
+}
+
+async function decodeCase(browser, origin, c, wavFile, shot) {
+  console.log(`decode ${c.type}`);
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1 });
+  await context.grantPermissions(['microphone'], { origin });
+  const errors = [];
+  await instrument(context, origin, errors);
+  const page = await context.newPage();
+  attachErrorCollectors(page, errors);
+  const dialogs = [];
+  page.on('dialog', async (d) => { dialogs.push(d.message()); await d.accept(); });
+
+  await page.goto(origin + '/', { waitUntil: 'load' });
+  await skipBoot(page);
+  await page.click('#listen-btn');
+  await page.waitForFunction(() => document.getElementById('status').textContent === 'LISTENING',
+    null, { timeout: 10000 });
+
+  await page.waitForFunction((needle) => document.getElementById('log').textContent.includes(needle),
+    c.expect, { timeout: 20000 }).catch(() => {});
+  const logText = await page.textContent('#log');
+  check(logText.includes(c.expect), `${c.type}: #log shows "${c.expect}"`);
+
+  if (c.type === 'url') {
+    // Clicking the decoded link runs the confirm flow; the accepted dialog reaches the stubbed window.open.
+    await page.click('#log a.log-link');
+    await page.waitForFunction(() => window.__opened.length > 0, null, { timeout: 5000 }).catch(() => {});
+    const opened = await page.evaluate(() => window.__opened);
+    check(dialogs.length === 1 && opened.length === 1 && opened[0] === new URL(c.text).href,
+      'url: confirm shown once and window.open called with the URL (stubbed)');
+  }
+
+  if (shot) {
+    fs.mkdirSync(outDir, { recursive: true });
+    await page.screenshot({ path: path.join(outDir, 'listening.png'), fullPage: false });
+    console.log('  shot ' + path.join(outDir, 'listening.png'));
+  }
+
+  check(errors.length === 0, `${c.type}: no page errors${errors.length ? ' -> ' + errors.join(' | ') : ''}`);
+  await context.close();
+}
+
+async function encodeSmoke(browser, origin) {
+  console.log('encode tab');
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1 });
+  const errors = [];
+  await instrument(context, origin, errors);
+  const page = await context.newPage();
+  attachErrorCollectors(page, errors);
+  await page.goto(origin + '/', { waitUntil: 'load' });
+  await skipBoot(page);
+  await page.click('#tab-encode');
+  await page.selectOption('#enc-type', 'text');
+  await page.fill('#enc-text', 'hello tape');
+  await page.waitForFunction(() => document.getElementById('enc-count').textContent.startsWith('10 /'));
+
+  await page.click('#enc-play');
+  const status = await page.textContent('#status');
+  check(status === 'PLAYING', 'encode: PLAY sets status PLAYING');
+
+  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), page.click('#enc-wav')]);
+  const dlPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bs-dl-')), dl.suggestedFilename());
+  await dl.saveAs(dlPath);
+  const head = fs.readFileSync(dlPath).subarray(0, 4).toString('ascii');
+  check(dl.suggestedFilename() === 'baud-spectrum-text.wav' && head === 'RIFF' && fs.statSync(dlPath).size > 44,
+    'encode: DOWNLOAD WAV produces a RIFF file');
+
+  check(errors.length === 0, `encode: no page errors${errors.length ? ' -> ' + errors.join(' | ') : ''}`);
+  await context.close();
+}
+
+async function main() {
+  const server = await serve();
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-wav-'));
+  const wavs = generateWavs(tmp);
+  console.log('origin ' + origin + '  wavs in ' + tmp);
+
+  const launchArgs = ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'];
+  try {
+    for (let i = 0; i < CASES.length; i++) {
+      const c = CASES[i];
+      const browser = await chromium.launch({
+        headless: true,
+        args: [...launchArgs, `--use-file-for-fake-audio-capture=${wavs[c.type]}`]
+      });
+      try { await decodeCase(browser, origin, c, wavs[c.type], i === 1); }
+      finally { await browser.close(); }
+    }
+    const browser = await chromium.launch({ headless: true, args: launchArgs });
+    try { await encodeSmoke(browser, origin); }
+    finally { await browser.close(); }
+  } finally {
+    server.close();
+  }
+
+  if (failures.length) {
+    console.log(`\n${failures.length} check(s) failed`);
+    process.exit(1);
+  }
+  console.log('\nall web checks passed');
+}
+
+main().catch((e) => { console.error(e); process.exit(1); });

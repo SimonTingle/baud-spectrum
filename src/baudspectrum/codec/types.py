@@ -16,7 +16,17 @@ class Mode(IntEnum):
     ULTRASONIC = 4
 
 
+class PayloadType(IntEnum):
+    """Payload type, carried in the TYPE byte of a v2 frame. v1 frames are always URL."""
+
+    URL = 0
+    TEXT = 1
+    WIFI = 2
+    VCARD = 3
+
+
 @dataclass(frozen=True)
 class Frame:
     mode: Mode
     payload: bytes
+    ptype: int = 0  # PayloadType value; v1 frames carry no type and report URL (0)

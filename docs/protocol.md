@@ -7,7 +7,24 @@ Conventions: all audio is mono float32 in [-1, 1] at 44100 Hz. Z80 timings are i
 
 ## 1. Payload
 
-A URL is turned into a payload in two steps.
+A v2 frame carries one of four payload types (`codec/types.py: PayloadType`). v1 frames carry no type and are always URLs.
+
+| TYPE | Name | Max bytes | Content |
+|------|------|-----------|---------|
+| 0 | URL | 256 | Prefix-coded URL, sections 1.1 and 1.2 |
+| 1 | TEXT | 1024 | UTF-8 text |
+| 2 | WIFI | 1024 | `WIFI:T:<auth>;S:<ssid>;P:<pass>;;` |
+| 3 | VCARD | 1024 | vCard 3.0 text |
+
+`codec/payload.py` provides `encode(Payload) -> bytes` and `decode(type, bytes) -> Payload`. Both raise `ValueError` on invalid input. Only URL payloads are ever opened by the listener. The other types are emitted as `text` events and logged.
+
+**TEXT.** Control and format characters (Unicode category `C*`) are removed on encode, except `\n` and `\t`. Decoding rejects any remaining control character. The limit of 1024 applies to the UTF-8 byte length.
+
+**WIFI.** The text must start with `WIFI:` and end with `;;`. It contains exactly three fields in the order `T`, `S`, `P`, separated by unescaped `;`. `T` is `WPA`, `WEP` or `nopass`. `S` is 1 to 32 bytes. `P` is required, and must be non-empty unless `T:nopass`. Inside `S` and `P`, a backslash may escape `\`, `;`, `,`, `:` or `"`. Any other backslash sequence is rejected.
+
+**VCARD.** The text must be `BEGIN:VCARD`, `VERSION:3.0`, one or more property lines, then `END:VCARD`, separated by `\n`. A trailing newline is allowed. Property lines must be uppercase `NAME[;PARAM=value]:value` where `NAME` is one of `FN`, `TEL`, `EMAIL`, `ORG`, `URL` or `NOTE`. `FN` is required. Any other property is rejected.
+
+### 1.1 URL sanitisation (`rx/security.py: validate`)
 
 ### 1.1 Sanitisation (`rx/security.py: validate`)
 
@@ -20,7 +37,7 @@ A URL is turned into a payload in two steps.
 7. Path, query and fragment are percent-encoded. Safe characters are `/ ? : @ ! $ & ' ( ) * + , ; = %`. A bare `%` not followed by two hex digits is escaped to `%25`.
 8. The output `scheme://host[:port]path[?query][#fragment]` must be at most 256 characters.
 
-### 1.2 Prefix coding (`codec/prefix.py`)
+### 1.2 URL prefix coding (`codec/prefix.py`)
 
 Encoding is greedy longest-match over the table below. Bytes `0x20`–`0x7E` are kept verbatim. Any other character is an error.
 
@@ -39,20 +56,38 @@ Encoding is greedy longest-match over the table below. Bytes `0x20`–`0x7E` are
 
 Decoding maps codes `0x80`–`0x91` back to their text. Printable ASCII is passed through. Any other byte (control bytes, `0x7F`, and unassigned `0x92`–`0xFF`) raises `ValueError`.
 
-Payload length is at most 255 bytes. The payload is not padded.
+Payload length is at most 256 bytes for URLs (never more than 255 after prefix coding). The payload is not padded.
 
 ## 2. Frame (core)
+
+Two layouts exist. The encoder always emits v2. The parser accepts both.
+
+**v2** (emitted by `framing.build`):
 
 ```
 offset  size   field
 0       2      MAGIC     "BS" (0x42 0x53)
-2       1      VERMODE   high nibble = VERSION (1); low nibble = Mode id
-3       1      LEN       payload length, 0..255
-4       LEN    PAYLOAD
-4+LEN   2      CRC16     big-endian, over bytes 2 .. 3+LEN (VERMODE..PAYLOAD)
+2       1      VERMODE   high nibble = VERSION (2); low nibble = Mode id
+3       1      TYPE      PayloadType (section 1)
+4       2      LEN       payload length, big-endian, 0..1024
+6       LEN    PAYLOAD
+6+LEN   2      CRC16     big-endian, over bytes 2 .. 5+LEN (VERMODE..PAYLOAD)
 ```
 
-Core length is `6 + LEN` (6 to 261 bytes).
+Core length is `8 + LEN`. URL payloads are limited to 256 bytes and other types to 1024.
+
+**v1** (legacy; parse only):
+
+```
+offset  size   field
+0       2      MAGIC     "BS"
+2       1      VERMODE   high nibble = VERSION (1); low nibble = Mode id
+3       1      LEN       payload length, 0..255
+4       LEN    PAYLOAD   always a URL
+4+LEN   2      CRC16     big-endian, over bytes 2 .. 3+LEN
+```
+
+Core length is `6 + LEN`. A v1 frame parses as `Frame(mode, payload, ptype=0)`.
 
 Mode ids (`codec/types.py`):
 
@@ -68,7 +103,7 @@ CRC is CRC-16/CCITT-FALSE: polynomial `0x1021`, initial value `0xFFFF`, no refle
 
 The CRC covers VERMODE through PAYLOAD only. MAGIC is not in the CRC; it is checked separately.
 
-Receiver checks, in order: FEC recovery; length at least 6; MAGIC equals `BS`; VERMODE high nibble equals 1; low nibble is a known mode; `core[3]` equals the actual payload length; CRC matches. Any failure discards the frame.
+Receiver checks, in order: FEC recovery; length at least 6; MAGIC equals `BS`; VERMODE high nibble is 1 or 2; low nibble is a known mode. For v2: length at least 8, TYPE is a known payload type, and the 16-bit LEN equals the actual payload length. For v1: `core[3]` equals the actual payload length. Then the CRC must match. Any failure discards the frame.
 
 ## 3. Forward error correction
 
@@ -88,7 +123,7 @@ One **burst** is: pilot, sync, data, end pulse, silence. Each burst carries its 
 
 A **transmission** is the burst sent twice, with 0.2 s of silence between copies. The receiver uses the first copy that passes CRC. A second identical copy is ignored (see `security.md`).
 
-`modem.transmit(url_payload, mode)` builds the frame, modulates one burst and returns the two-burst transmission as float32. `modem.receive(x)` is the offline receiver: it runs the detector first, then tries the detected mode and every other mode until one yields a frame that passes `framing.parse`. Payloads over 255 bytes are rejected.
+`modem.transmit(payload, mode, ptype=URL)` builds the v2 frame, modulates one burst and returns the two-burst transmission as float32. `modem.receive(x)` is the offline receiver: it runs the detector first, then tries the detected mode and every other mode until one yields a frame that passes `framing.parse`. The returned `Frame` carries `ptype`. Payloads over the per-type limit are rejected. `modem.encode_url(url, mode)` is unchanged and sends a URL payload.
 
 ## 5. Spectrum pulse modem (`modem/spectrum.py`)
 
