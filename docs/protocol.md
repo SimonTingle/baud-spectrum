@@ -207,7 +207,7 @@ AFSK and ultrasonic: 1200 and 600 baud. With UART framing (10 bits per byte), th
 
 ## 12. Acoustic modes (`modem/acoustic.py`)
 
-Echo-proof 64-tone MFSK for speaker-to-microphone paths. Mode ids (low nibble of VERMODE): 5 `acoustic_fast`, 6 `acoustic_balanced`, 7 `acoustic_robust`. The frame is the unchanged v2 `framing.build` output (RS(255,223) chunks, CRC), sent **once** (no second burst). CLI: `--mode acoustic --speed fast|balanced|robust` (default balanced). All times are seconds, converted to samples with `round(t * sr)` (any `sr`); tone and chirp sample `n` of a segment uses `t = n / sr`.
+Echo-proof 64-tone MFSK for speaker-to-microphone paths. Mode ids (low nibble of VERMODE): 5 `acoustic_fast`, 6 `acoustic_balanced`, 7 `acoustic_robust`, 8 `acoustic_ultra_fast`, 9 `acoustic_ultra_robust` (near-ultrasonic, section 12.6). The frame is the unchanged v2 `framing.build` output (RS(255,223) chunks, CRC), sent **once** (no second burst). CLI: `--mode acoustic --speed fast|balanced|robust|ultra-fast|ultra-robust` (default balanced). All times are seconds, converted to samples with `round(t * sr)` (any `sr`); tone and chirp sample `n` of a segment uses `t = n / sr`.
 
 ### 12.1 Parameters
 
@@ -257,3 +257,27 @@ Tone `k` (0..63) has frequency `f0 + k*df`. Group `g` (0..3) owns tones `16g..16
 ### 12.5 Measured
 
 Wire rate is 2 bytes per symbol period: FAST 71.4 B/s, BALANCED 35.1 B/s, ROBUST 17.4 B/s. A 260-character TEXT message is a 332-byte frame: burst 5.65 s / 10.61 s / 20.82 s (fixed overhead 1.0 / 1.15 / 1.7 s). Passes 5/5 seeds of `tools/room_sim.py` at every cell of the target table (FAST to RT60 0.2 s / DRR +10, BALANCED to 0.3 / +6, ROBUST to 0.4 / +3), also at SNR 15 dB, +-1000 ppm clock, 48 kHz input and x0.05 amplitude, and all combined. A 20.8 s ROBUST burst decodes in about 0.7 s CPU.
+
+### 12.6 Near-ultrasonic modes (ULTRA_FAST, ULTRA_ROBUST)
+
+Same design as 12.1 to 12.5 (64 tones, 4 groups of 16, Gray, interleaver, header, training, single burst, erasure RS), moved to **18.5-21 kHz** so the burst is near-silent. Differences from the audible modes:
+
+| | ULTRA_FAST (id 8) | ULTRA_ROBUST (id 9) |
+|---|---|---|
+| tone burst Ts / guard Tg | 0.030 / 0.006 | 0.056 / 0.020 |
+| ramp (raised cosine, each end) | 0.005 | 0.006 |
+| rx window start (delay) / length W | 0.005 / 0.025 | 0.006 / 0.050 |
+| f0 (Hz) / spacing df (Hz) | 18550 / 40 (n=1) | 18550 / 40 (n=2) |
+| top tone (Hz) | 21070 | 21070 |
+| sync chirp | 18500->21000 up | 21000->18500 down |
+| symbol period | 0.036 | 0.076 |
+
+- **No arpeggio.** The burst starts with the 0.05 s silence, then the sync chirp. Chirp definition, 0.15 s length, amplitude 0.9 and 0.01 s taper are as in 12.2; only the sweep band differs. Chirp kinds are therefore six sweeps in two bands (audible 600-6000 Hz: up, down, up+down; ultra 18500-21000 Hz: up, down). Every mode has its own kind, and the matched filters of one band do not respond to the other, so audible and ultra bursts are never confused. The detector scores all five kinds on shared correlations.
+- **Ramps** of 5-6 ms keep the switching spectrum away from the audible range: energy below 17 kHz is about 93-99 dB under the in-band (18.3-21.2 kHz) energy, and about 45 dB (FAST) / 52 dB (ROBUST) under it above 21.2 kHz (tested: below 17 kHz at least 40 dB, above 21.2 kHz at least 30 dB, at 44.1 and 48 kHz). The top tone is 21.07 kHz, leaving 0.9 kHz below Nyquist at 44.1 kHz.
+- **Header clock ratio.** At 21 kHz a +-0.1 % sample-clock error moves tones by about half of df, so the header cannot be read at ratio 1. Before reading the header the receiver evaluates ratios `1 + 0.0005*i`, `i = -3..3` (range +-0.15 %, narrower than the comb period df/21 kHz = 0.19 %), each with its own tone frequencies `f_k / r` and window positions, and keeps the one maximising the power of the strongest tone of each group over the three header symbols (first maximum wins). The header is then read at that ratio. The final ratio still comes from the end chirp (12.4 step 3).
+- A single (not up+down) chirp is used by ULTRA_ROBUST because the time shift of an up+down correlation peak under clock error (about 1.3 ms at 1000 ppm in this band) would split its two sweeps.
+- Everything else (training, header, interleaver, framing, erasure schedule, detection thresholds) is unchanged. The tone-spacing rule `df * W` integer holds (1 and 2).
+
+Simulator: `tools/room_sim.py` `room(..., hf=True)` replaces the 9 kHz low-pass by a 250 Hz high-pass and a linear-phase FIR with -1.5 dB at 16 kHz, -3 dB at 18 kHz, -6 dB at 20 kHz, -12 dB at 21 kHz.
+
+Measured (5 seeds each, `hf=True`, SNR 20 dB, 120-character TEXT and 40-character URL): ULTRA_FAST passes RT60 0.15 / DRR +15 and 0.2 / +10 (in fact also 0.3 / +6 and 0.4 / +3 on the 5 seeds tried); ULTRA_ROBUST passes those and 0.3 / +6 (also 0.4 / +3); both pass +-1000 ppm clock, 48 kHz input and SNR 15 dB. Wire rate: FAST 55.6 B/s, ROBUST 26.3 B/s. 120-character TEXT burst: 3.6 s / 7.0 s; 40-character URL: 2.0 s / 3.6 s (including the 0.05 s lead-in, chirps and 0.15 s tail). Practical limit: the device speaker and microphone must reach 20 kHz, and many phone speakers roll off well before that.

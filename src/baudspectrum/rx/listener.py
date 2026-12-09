@@ -49,6 +49,8 @@ _ACOUSTIC_BY_SPEED = {
     "fast": Mode.ACOUSTIC_FAST,
     "balanced": Mode.ACOUSTIC_BALANCED,
     "robust": Mode.ACOUSTIC_ROBUST,
+    "ultra-fast": Mode.ACOUSTIC_ULTRA_FAST,
+    "ultra-robust": Mode.ACOUSTIC_ULTRA_ROBUST,
 }
 _ACOUSTIC_MODES = tuple(_ACOUSTIC_BY_SPEED.values())
 
@@ -144,6 +146,7 @@ class _Listener:
         self._acoustic = acoustic  # chirp-sync acoustic demod running alongside the Detector
         self._acoustic_live = False
         self._demod: _Demod | None = None
+        self._mode: Mode | None = None
         self._fixed = False
         self._replay: deque[np.ndarray] = deque(maxlen=REPLAY_CHUNKS)
         self._last_active = clock()
@@ -152,6 +155,7 @@ class _Listener:
 
     def start(self, mode: Mode, fixed: bool) -> None:
         self._demod = self._make_demod(mode)
+        self._mode = mode
         self._fixed = fixed
         self._emit(Event("mode", mode))
 
@@ -163,15 +167,20 @@ class _Listener:
         x = self._agc.process(raw)
 
         frames: list[bytes] = []
-        if self._acoustic is not None and self._demod is None:
+        ac = self._acoustic
+        if ac is not None and self._acoustic_searching():
             # Auto mode: the acoustic chirp search runs on every block; while a burst is
             # being received the pilot Detector is held off (its tones would false-trigger).
-            frames = self._acoustic.feed(x)
-            live = self._acoustic.active
+            frames = ac.feed(x)
+            live = ac.active
             if live and not self._acoustic_live:
-                self._emit(Event("mode", self._acoustic.mode))
+                self._emit(Event("mode", ac.mode))
             self._acoustic_live = live
             if live or frames:
+                # The near-ultrasonic acoustic modes look like an 18-19.5 kHz pilot to the
+                # Detector: a tentative ULTRASONIC guess gives way to the chirp-confirmed burst.
+                self._demod = None
+                self._detector.reset()
                 self._replay.clear()
                 for data in frames:
                     await self._handle(data)
@@ -196,13 +205,18 @@ class _Listener:
         if not self._fixed and self._demod is not None and now - self._last_active > IDLE_SILENCE_S:
             await self.finish()
 
+    def _acoustic_searching(self) -> bool:
+        """Acoustic search runs while idle or while only an ULTRASONIC guess is active."""
+        return self._demod is None or (not self._fixed and self._mode is Mode.ULTRASONIC)
+
     async def finish(self) -> None:
         """Flush the demodulator and, in auto mode, return to detection."""
-        if self._acoustic is not None and self._demod is None:
+        if self._acoustic is not None and self._acoustic_searching():
             for data in self._acoustic.flush():
                 await self._handle(data)
             self._acoustic_live = False
-            return
+            if self._demod is None:
+                return
         if self._demod is None:
             return
         frames = self._demod.flush()

@@ -26,7 +26,7 @@ from baudspectrum.modem import sim as channel
 SAMPLE_RATE = 44100
 _MARKER_NAME = "autostart-installed"
 _SPEEDS = ("rom", "turbo", "hyper")
-_ACOUSTIC_SPEEDS = ("fast", "balanced", "robust")
+_ACOUSTIC_SPEEDS = ("fast", "balanced", "robust", "ultra-fast", "ultra-robust")
 _SPECTRUM_SPEEDS = frozenset({Mode.SPECTRUM_ROM, Mode.SPECTRUM_TURBO, Mode.SPECTRUM_HYPER})
 _PAYLOAD_TYPES = {
     "url": PayloadType.URL,
@@ -78,7 +78,7 @@ def _speed_literal(speed: str) -> Literal["rom", "turbo", "hyper"]:
     type=click.Choice(_SPEEDS + _ACOUSTIC_SPEEDS),
     default=None,
     help="Spectrum speed rom|turbo|hyper (default: config speed); "
-    "acoustic speed fast|balanced|robust (default: balanced).",
+    "acoustic speed fast|balanced|robust|ultra-fast|ultra-robust (default: balanced).",
 )
 @click.option("--out", type=click.Path(dir_okay=False, path_type=Path), help="Write a WAV file.")
 @click.option("--play", is_flag=True, help="Play the burst on the default output device.")

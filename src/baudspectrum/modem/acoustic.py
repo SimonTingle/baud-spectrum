@@ -24,7 +24,7 @@ from numpy.typing import NDArray
 from baudspectrum.codec import fec
 from baudspectrum.codec.types import Mode
 
-Speed = Literal["fast", "balanced", "robust"]
+Speed = Literal["fast", "balanced", "robust", "ultra-fast", "ultra-robust"]
 
 N_TONES = 64
 N_GROUPS = 4
@@ -35,6 +35,8 @@ CHIRP_F1 = 6000.0
 CHIRP_S = 0.15
 CHIRP_TAPER_S = 0.01
 CHIRP_AMP = 0.9
+ULTRA_CHIRP_F0 = 18500.0
+ULTRA_CHIRP_F1 = 21000.0
 ARPEGGIO_HZ = (523.25, 659.25, 880.0, 1046.5, 1318.5, 1760.0)
 ARPEGGIO_NOTE_S = 0.05
 ARPEGGIO_AMP = 0.25
@@ -49,6 +51,10 @@ MAX_FRAME = 2047
 DETECT_THRESHOLD = 0.2
 END_THRESHOLD = 0.1
 MAX_DRIFT = 0.005
+# Header clock-ratio hypotheses (``Params.ratio_search``).  The tone comb repeats every
+# df, i.e. every 0.2 % at 20 kHz, so the search must stay narrower than that.
+RATIO_STEP = 0.0005
+RATIO_RANGE = 0.0015
 GOLDEN = 0.6180339887
 
 
@@ -61,8 +67,10 @@ class Params:
     win: float  # receiver window length
     f0: float  # first tone
     df: float  # tone spacing
-    chirp: Literal["up", "down", "updown"]
+    chirp: str  # sync chirp kind, see ``_PARTS``
     mode: Mode
+    arpeggio: bool = True  # audible preamble (False for the near-ultrasonic modes)
+    ratio_search: bool = False  # estimate the clock ratio from the training symbols first
 
 
 PARAMS: dict[str, Params] = {
@@ -73,9 +81,51 @@ PARAMS: dict[str, Params] = {
     "robust": Params(
         0.090, 0.025, 0.004, 0.010, 0.080, 1000.0, 75.0, "updown", Mode.ACOUSTIC_ROBUST
     ),
+    "ultra-fast": Params(
+        0.030,
+        0.006,
+        0.005,
+        0.005,
+        0.025,
+        18550.0,
+        40.0,
+        "uup",
+        Mode.ACOUSTIC_ULTRA_FAST,
+        False,
+        True,
+    ),
+    "ultra-robust": Params(
+        0.056,
+        0.020,
+        0.006,
+        0.006,
+        0.050,
+        18550.0,
+        40.0,
+        "udown",
+        Mode.ACOUSTIC_ULTRA_ROBUST,
+        False,
+        True,
+    ),
 }
 _SPEED_BY_MODE = {p.mode: name for name, p in PARAMS.items()}
-_CHIRP_ORDER = ("up", "down", "updown")
+# Sync chirp kinds: sweeps they are made of, and the sweep definitions (Hz).  The audible
+# modes sweep 600-6000 Hz, the near-ultrasonic ones 18.5-21 kHz, so a receiver never
+# mistakes one family for the other.
+_PARTS = {
+    "up": ("up",),
+    "down": ("down",),
+    "updown": ("up", "down"),
+    "uup": ("uup",),
+    "udown": ("udown",),
+}
+_SWEEPS = {
+    "up": (CHIRP_F0, CHIRP_F1),
+    "down": (CHIRP_F1, CHIRP_F0),
+    "uup": (ULTRA_CHIRP_F0, ULTRA_CHIRP_F1),
+    "udown": (ULTRA_CHIRP_F1, ULTRA_CHIRP_F0),
+}
+_CHIRP_ORDER = tuple(p.chirp for p in PARAMS.values())
 
 
 def speed_of(mode: Mode) -> Speed:
@@ -137,8 +187,9 @@ def _taper(n: int, taper: int) -> NDArray[np.float64]:
     return env
 
 
-def _sweep(f_a: float, f_b: float, sr: int) -> NDArray[np.complex128]:
-    """Complex linear sweep f_a -> f_b over CHIRP_S with Tukey taper (analytic form)."""
+def _sweep(part: str, sr: int) -> NDArray[np.complex128]:
+    """Complex linear sweep over CHIRP_S with Tukey taper (analytic form)."""
+    f_a, f_b = _SWEEPS[part]
     n = round(CHIRP_S * sr)
     t = np.arange(n) / sr
     phase = 2 * np.pi * (f_a * t + (f_b - f_a) * t * t / (2 * CHIRP_S))
@@ -149,13 +200,7 @@ def _sweep(f_a: float, f_b: float, sr: int) -> NDArray[np.complex128]:
 
 @lru_cache(maxsize=8)
 def _chirp_template(kind: str, sr: int) -> NDArray[np.complex128]:
-    up = _sweep(CHIRP_F0, CHIRP_F1, sr)
-    down = _sweep(CHIRP_F1, CHIRP_F0, sr)
-    if kind == "up":
-        return up
-    if kind == "down":
-        return down
-    return np.concatenate([up, down])
+    return np.concatenate([_sweep(part, sr) for part in _PARTS[kind]])
 
 
 def _chirp(kind: str, sr: int) -> NDArray[np.float64]:
@@ -174,7 +219,7 @@ def _arpeggio(sr: int) -> NDArray[np.float64]:
 
 def _timeline(p: Params) -> tuple[float, float, float]:
     """(period, offset of first training symbol, chirp length) relative to chirp start."""
-    chirp_len = CHIRP_S * (2 if p.chirp == "updown" else 1)
+    chirp_len = CHIRP_S * len(_PARTS[p.chirp])
     return p.ts + p.tg, chirp_len + GAP_S, chirp_len
 
 
@@ -216,7 +261,7 @@ def modulate(frame: bytes, speed: Speed = "balanced", sr: int = 44100) -> NDArra
     data_syms[:N_TRAIN] = TONE_AMP * train_sym[None, :]
 
     chirp = _chirp(p.chirp, sr)
-    pre = _arpeggio(sr)
+    pre = _arpeggio(sr) if p.arpeggio else np.zeros(0)
     start_chirp = len(pre) + round(PRE_SILENCE_S * sr)
     sym0 = start_chirp + round(t_train * sr)
     end_chirp = start_chirp + round((t_train + n_sym * period + GAP_S) * sr)
@@ -336,8 +381,13 @@ class Demod:
         """Best chirp (start index in ``x``, kind) with normalised score above threshold."""
         best_raw = 0.0
         best: tuple[int, str] | None = None
+        mags = (
+            _part_mags(x, self.sr, ("up", "down", "uup", "udown"))
+            if x.size >= _chirp_template("up", self.sr).size
+            else None
+        )
         for kind in _CHIRP_ORDER:
-            got = _chirp_scores(x, kind, self.sr)
+            got = _chirp_scores(x, kind, self.sr, mags)
             if got is None:
                 continue
             raw, score = got
@@ -422,8 +472,10 @@ class Demod:
         r = (pos - self._s0) / end_nom
         return r if abs(r - 1.0) <= MAX_DRIFT else 1.0
 
-    def _tone_mags(self, p: Params, ratio: float, first: int, count: int) -> NDArray[np.float64]:
-        """|correlation| of every tone over each symbol window: shape (count, 64)."""
+    def _tone_mags(
+        self, p: Params, ratio: float, first: int, count: int, tones: slice = slice(None)
+    ) -> NDArray[np.float64]:
+        """|correlation| of the tones over each symbol window: shape (count, n_tones)."""
         sr = self.sr
         period, t_train, _ = _timeline(p)
         wn = max(8, round(p.win * sr * ratio))
@@ -433,12 +485,31 @@ class Demod:
         ok = (idx >= 0) & (idx < self._buf.size)
         seg = np.where(ok, self._buf[np.clip(idx, 0, max(self._buf.size - 1, 0))], 0.0)
         n = np.arange(wn)
-        freqs = tone_freq(p) / ratio
+        freqs = tone_freq(p)[tones] / ratio
         basis = np.exp(-2j * np.pi * n[:, None] * freqs[None, :] / sr)
         return np.abs(seg @ basis)
 
+    def _header_ratio(self, p: Params) -> float:
+        """Clock-ratio hypothesis under which the header tones are sharpest.
+
+        Near 21 kHz a 0.1 % clock error shifts tones by half their spacing, so the header
+        cannot be read at ratio 1, and the sync chirp alone does not give the ratio.  The
+        score of a hypothesis is the summed power of the strongest tone of each group in
+        the three header symbols (a mistuned comb splits its power between two tones).
+        """
+        if not p.ratio_search:
+            return 1.0
+        steps = round(RATIO_RANGE / RATIO_STEP)
+        cands = [1.0 + RATIO_STEP * i for i in range(-steps, steps + 1)]
+        score = []
+        for r in cands:
+            mags = self._tone_mags(p, r, N_TRAIN, N_HEADER)
+            top = (mags**2).reshape(N_HEADER, N_GROUPS, GROUP_SIZE).max(axis=2)
+            score.append(float(top.sum()))
+        return cands[int(np.argmax(score))]
+
     def _read_header(self, p: Params) -> int | None:
-        mags = self._tone_mags(p, 1.0, 0, N_TRAIN + N_HEADER)
+        mags = self._tone_mags(p, self._header_ratio(p), 0, N_TRAIN + N_HEADER)
         eq = _equalise(mags)
         hdr = eq[N_TRAIN:].sum(axis=0).reshape(N_GROUPS, GROUP_SIZE)
         nib = _GRAY_INV[np.argmax(hdr, axis=1)]
@@ -457,29 +528,45 @@ def _template_spec(kind: str, sr: int, nfft: int) -> NDArray[np.complex128]:
     return np.conj(np.fft.fft(_chirp_template(kind, sr), nfft))
 
 
+def _part_mags(
+    x: NDArray[np.float64], sr: int, parts: tuple[str, ...]
+) -> dict[str, NDArray[np.float64]]:
+    """Unit-template correlation magnitude of each sweep in ``parts`` at every start of ``x``."""
+    n1 = _chirp_template(parts[0], sr).size
+    nfft = _fft_len(x.size + n1)
+    spec = np.fft.fft(x, nfft)
+    return {
+        k: np.abs(np.fft.ifft(spec * _template_spec(k, sr, nfft)))[: x.size - n1 + 1]
+        / math.sqrt(n1)
+        for k in parts
+    }
+
+
 def _chirp_scores(
-    x: NDArray[np.float64], kind: str, sr: int
+    x: NDArray[np.float64],
+    kind: str,
+    sr: int,
+    mags: dict[str, NDArray[np.float64]] | None = None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]] | None:
     """Matched-filter statistics for chirp ``kind`` at every start index of ``x``.
 
     Returns ``(raw, score)``: ``raw`` is the unit-template correlation magnitude (used to
     rank kinds), ``score`` is normalised by local energy (1.0 = perfect match).  The
-    up-down chirp is correlated as the incoherent sum of its two sweeps, which tolerates
-    sample-clock error.
+    up-down chirps are correlated as the incoherent sum of their two sweeps, which tolerates
+    sample-clock error.  ``mags`` may carry precomputed ``_part_mags`` (shared by kinds).
     """
-    parts = ("up", "down") if kind == "updown" else (kind,)
+    parts = _PARTS[kind]
     n1 = _chirp_template(parts[0], sr).size
     total = n1 * len(parts)
     if x.size < total:
         return None
-    nfft = _fft_len(x.size + n1)
-    spec = np.fft.fft(x, nfft)
-    mags = [
-        np.abs(np.fft.ifft(spec * _template_spec(k, sr, nfft)))[: x.size - n1 + 1] / math.sqrt(n1)
-        for k in parts
-    ]
+    if mags is None:
+        mags = _part_mags(x, sr, parts)
     m = x.size - total + 1
-    raw = (mags[0][:m] + mags[1][n1 : n1 + m]) / math.sqrt(2.0) if len(parts) == 2 else mags[0]
+    if len(parts) == 2:
+        raw = (mags[parts[0]][:m] + mags[parts[1]][n1 : n1 + m]) / math.sqrt(2.0)
+    else:
+        raw = mags[parts[0]]
     cs = np.concatenate([[0.0], np.cumsum(x * x)])
     energy = cs[total:] - cs[:m]
     score = raw * math.sqrt(2.0) / np.sqrt(energy + 1e-12)

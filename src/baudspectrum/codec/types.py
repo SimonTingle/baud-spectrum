@@ -17,6 +17,8 @@ class Mode(IntEnum):
     ACOUSTIC_FAST = 5
     ACOUSTIC_BALANCED = 6
     ACOUSTIC_ROBUST = 7
+    ACOUSTIC_ULTRA_FAST = 8
+    ACOUSTIC_ULTRA_ROBUST = 9
 
 
 class PayloadType(IntEnum):

@@ -138,8 +138,8 @@ function rsRecover(bytes) {
 }
 
 /* ---------- Frame (v1 parse, v2 build+parse) ---------- */
-const MODES = { rom: 0, turbo: 1, hyper: 2, afsk: 3, ultrasonic: 4, acoustic_fast: 5, acoustic_balanced: 6, acoustic_robust: 7 };
-const MODE_NAMES = ['rom', 'turbo', 'hyper', 'afsk', 'ultrasonic', 'acoustic_fast', 'acoustic_balanced', 'acoustic_robust'];
+const MODES = { rom: 0, turbo: 1, hyper: 2, afsk: 3, ultrasonic: 4, acoustic_fast: 5, acoustic_balanced: 6, acoustic_robust: 7, acoustic_ultra_fast: 8, acoustic_ultra_robust: 9 };
+const MODE_NAMES = ['rom', 'turbo', 'hyper', 'afsk', 'ultrasonic', 'acoustic_fast', 'acoustic_balanced', 'acoustic_robust', 'acoustic_ultra_fast', 'acoustic_ultra_robust'];
 const TYPES = { url: 0, text: 1, wifi: 2, vcard: 3 };
 const TYPE_NAMES = ['url', 'text', 'wifi', 'vcard'];
 const MAX_URL = 256, MAX_OTHER = 1024;
@@ -167,7 +167,7 @@ function parseFrame(data) {
   const core = rsRecover(data);
   if (!core || core.length < 6 || core[0] !== 0x42 || core[1] !== 0x53) return null;
   const vm = core[2], ver = vm >> 4, mode = vm & 15;
-  if (mode > 7) return null;
+  if (mode > 9) return null;
   let ptype, len, hdr;
   if (ver === 1) { ptype = 0; len = core[3]; hdr = 4; }
   else if (ver === 2) {
@@ -623,19 +623,26 @@ function detectMode(x, sr) {
 
 /* ---------- Acoustic modem (port of modem/acoustic.py, docs/protocol.md section 12) ---------- */
 const AC_TONES = 64, AC_GROUPS = 4, AC_GSIZE = 16, AC_PEAK = 0.8;
-const AC_CHIRP_F0 = 600, AC_CHIRP_F1 = 6000, AC_CHIRP_S = 0.15, AC_CHIRP_TAPER_S = 0.01, AC_CHIRP_AMP = 0.9;
+const AC_CHIRP_F0 = 600, AC_CHIRP_F1 = 6000, AC_ULTRA_F0 = 18500, AC_ULTRA_F1 = 21000, AC_CHIRP_S = 0.15, AC_CHIRP_TAPER_S = 0.01, AC_CHIRP_AMP = 0.9;
 const AC_ARP_HZ = [523.25, 659.25, 880.0, 1046.5, 1318.5, 1760.0], AC_ARP_NOTE_S = 0.05, AC_ARP_AMP = 0.25;
 const AC_PRE_S = 0.05, AC_GAP_S = 0.03, AC_TAIL_S = 0.15, AC_NTRAIN = 2, AC_NHEADER = 3;
 const AC_TRAIN_AMP = 0.5, AC_TONE_AMP = 0.25, AC_MAX_FRAME = 2047;
 const AC_DETECT = 0.2, AC_END_THRESHOLD = 0.1, AC_MAX_DRIFT = 0.005, AC_GOLDEN = 0.6180339887;
+const AC_RATIO_STEP = 0.0005, AC_RATIO_RANGE = 0.0015; // header clock-ratio hypotheses of the ultra modes (comb repeats every df)
 const AC_PARAMS = {
   fast: { ts: 0.022, tg: 0.006, ramp: 0.002, delay: 0.002, win: 0.020, f0: 1000, df: 50, chirp: 'up', mode: 5 },
   balanced: { ts: 0.045, tg: 0.012, ramp: 0.003, delay: 0.005, win: 0.040, f0: 1000, df: 75, chirp: 'down', mode: 6 },
-  robust: { ts: 0.090, tg: 0.025, ramp: 0.004, delay: 0.010, win: 0.080, f0: 1000, df: 75, chirp: 'updown', mode: 7 }
+  robust: { ts: 0.090, tg: 0.025, ramp: 0.004, delay: 0.010, win: 0.080, f0: 1000, df: 75, chirp: 'updown', mode: 7 },
+  // near-ultrasonic: no arpeggio, header clock-ratio search (docs/protocol.md section 12.6)
+  ultra_fast: { ts: 0.030, tg: 0.006, ramp: 0.005, delay: 0.005, win: 0.025, f0: 18550, df: 40, chirp: 'uup', mode: 8, ultra: true },
+  ultra_robust: { ts: 0.056, tg: 0.020, ramp: 0.006, delay: 0.006, win: 0.050, f0: 18550, df: 40, chirp: 'udown', mode: 9, ultra: true }
 };
-const AC_SPEED_BY_MODE = { 5: 'fast', 6: 'balanced', 7: 'robust' };
-const AC_SPEED_BY_CHIRP = { up: 'fast', down: 'balanced', updown: 'robust' };
-const AC_CHIRP_ORDER = ['up', 'down', 'updown'];
+const AC_SPEED_BY_MODE = { 5: 'fast', 6: 'balanced', 7: 'robust', 8: 'ultra_fast', 9: 'ultra_robust' };
+const AC_SPEED_BY_CHIRP = { up: 'fast', down: 'balanced', updown: 'robust', uup: 'ultra_fast', udown: 'ultra_robust' };
+const AC_CHIRP_ORDER = ['up', 'down', 'updown', 'uup', 'udown'];
+const AC_PARTS = { up: ['up'], down: ['down'], updown: ['up', 'down'], uup: ['uup'], udown: ['udown'] };
+const AC_SWEEPS = { up: [AC_CHIRP_F0, AC_CHIRP_F1], down: [AC_CHIRP_F1, AC_CHIRP_F0], uup: [AC_ULTRA_F0, AC_ULTRA_F1], udown: [AC_ULTRA_F1, AC_ULTRA_F0] };
+const AC_PART_IDX = { up: 0, down: 1, uup: 2, udown: 3 }; // ChirpCorrelator template order
 const AC_GRAY = Array.from({ length: 16 }, (_, v) => v ^ (v >> 1));
 const AC_GRAY_INV = (function () { const g = new Array(16); for (let v = 0; v < 16; v++) g[AC_GRAY[v]] = v; return g; })();
 const isAcousticMode = m => m in AC_SPEED_BY_MODE;
@@ -658,7 +665,7 @@ function acParseHeader(n) {
 }
 const acNSymbols = nbytes => (nbytes + 1) >> 1;
 const acTimeline = p => { // [period, t_train, chirp_len] in seconds, relative to chirp start
-  const chirpLen = AC_CHIRP_S * (p.chirp === 'updown' ? 2 : 1);
+  const chirpLen = AC_CHIRP_S * AC_PARTS[p.chirp].length;
   return [p.ts + p.tg, chirpLen + AC_GAP_S, chirpLen];
 };
 
@@ -667,8 +674,8 @@ function acTaper(n, taper) {
   for (let i = 0; i < k; i++) { const r = 0.5 - 0.5 * Math.cos(Math.PI * (i + 0.5) / k); env[i] = r; env[n - 1 - i] = r; }
   return env;
 }
-function acSweep(fa, fb, sr) { // complex sweep with Tukey taper
-  const n = pyRound(AC_CHIRP_S * sr), env = acTaper(n, pyRound(AC_CHIRP_TAPER_S * sr));
+function acSweep(part, sr) { // complex sweep with Tukey taper
+  const [fa, fb] = AC_SWEEPS[part], n = pyRound(AC_CHIRP_S * sr), env = acTaper(n, pyRound(AC_CHIRP_TAPER_S * sr));
   const re = new Float64Array(n), im = new Float64Array(n);
   for (let i = 0; i < n; i++) {
     const t = i / sr, ph = 2 * Math.PI * (fa * t + (fb - fa) * t * t / (2 * AC_CHIRP_S));
@@ -679,11 +686,11 @@ function acSweep(fa, fb, sr) { // complex sweep with Tukey taper
 const acTemplateCache = new Map();
 function acTemplates(sr) {
   let t = acTemplateCache.get(sr);
-  if (!t) { t = { up: acSweep(AC_CHIRP_F0, AC_CHIRP_F1, sr), down: acSweep(AC_CHIRP_F1, AC_CHIRP_F0, sr) }; acTemplateCache.set(sr, t); }
+  if (!t) { t = {}; for (const k of Object.keys(AC_SWEEPS)) t[k] = acSweep(k, sr); acTemplateCache.set(sr, t); }
   return t;
 }
 function acChirpWave(kind, sr) {
-  const t = acTemplates(sr), parts = kind === 'updown' ? [t.up, t.down] : [t[kind]];
+  const t = acTemplates(sr), parts = AC_PARTS[kind].map(k => t[k]);
   const out = new Float64Array(parts.reduce((a, p) => a + p.n, 0)); let o = 0;
   for (const p of parts) { for (let i = 0; i < p.n; i++) out[o + i] = AC_CHIRP_AMP * p.re[i]; o += p.n; }
   return out;
@@ -712,7 +719,7 @@ function acModulate(frame, speed, sr) {
     const sch = Math.PI * k * k / AC_TONES;
     for (let i = 0; i < tsN; i++) trainSym[i] += AC_TRAIN_AMP * Math.sin(2 * Math.PI * freqs[k] * (i / sr) + sch) * env[i];
   }
-  const chirp = acChirpWave(p.chirp, sr), pre = acArpeggio(sr);
+  const chirp = acChirpWave(p.chirp, sr), pre = p.ultra ? new Float64Array(0) : acArpeggio(sr);
   const startChirp = pre.length + pyRound(AC_PRE_S * sr), sym0 = startChirp + pyRound(tTrain * sr);
   const endChirp = startChirp + pyRound((tTrain + nSym * period + AC_GAP_S) * sr);
   const out = new Float64Array(endChirp + chirp.length + pyRound(AC_TAIL_S * sr));
@@ -765,7 +772,7 @@ class ChirpCorrelator {
     this.nfft = nfft; this.hop = nfft - this.n1 + 1; this.fft = new FFT(nfft);
     this.xr = new Float64Array(nfft); this.xi = new Float64Array(nfft);
     this.yr = new Float64Array(nfft); this.yi = new Float64Array(nfft);
-    this.spec = [t.up, t.down].map(tp => {
+    this.spec = [t.up, t.down, t.uup, t.udown].map(tp => {
       const re = new Float64Array(nfft), im = new Float64Array(nfft);
       re.set(tp.re); im.set(tp.im); this.fft.run(re, im);
       for (let i = 0; i < nfft; i++) im[i] = -im[i]; // conj
@@ -779,7 +786,7 @@ class ChirpCorrelator {
     for (let i = 0; i < cnt; i++) xr[i] = x[start + i];
     xr.fill(0, cnt); xi.fill(0); this.fft.run(xr, xi);
   }
-  /** |corr| / sqrt(n1) of template `which` (0 up, 1 down) for starts start..start+m-1 into out[off..]. */
+  /** |corr| / sqrt(n1) of template `which` (0 up, 1 down, 2 uup, 3 udown) for starts start..start+m-1 into out[off..]. */
   inverse(which, out, off, m) {
     const { xr, xi, yr, yi, nfft, scale } = this, T = this.spec[which];
     for (let i = 0; i < nfft; i++) { // Y = X * conj(T), swapped re/im so a forward FFT inverts
@@ -791,24 +798,25 @@ class ChirpCorrelator {
   }
 }
 
-/** Chirp match statistics from correlation arrays; {raw, score} (length m) or null. */
-function acScores(cu, cd, cs, cn, kind, n1) {
-  const total = kind === 'updown' ? 2 * n1 : n1, m = kind === 'updown' ? cn - n1 : cn;
+/** Chirp match statistics from correlation arrays cc[template]; {raw, score} (length m) or null. */
+function acScores(cc, cs, cn, kind, n1) {
+  const parts = AC_PARTS[kind], total = n1 * parts.length, m = cn - (total - n1);
   if (m <= 0) return null;
+  const a = cc[AC_PART_IDX[parts[0]]], b = parts.length === 2 ? cc[AC_PART_IDX[parts[1]]] : null;
   const raw = new Float64Array(m), score = new Float64Array(m), r2 = Math.SQRT2;
   for (let i = 0; i < m; i++) {
-    const r = kind === 'up' ? cu[i] : kind === 'down' ? cd[i] : (cu[i] + cd[i + n1]) / r2;
+    const r = b ? (a[i] + b[i + n1]) / r2 : a[i];
     raw[i] = r; score[i] = r * r2 / Math.sqrt(cs[i + total] - cs[i] + 1e-12);
   }
   return { raw, score };
 }
-function acCorrAll(cor, x, len) { // correlations of up/down templates at every start of x[0..len)
-  const cn = len - cor.n1 + 1, cu = new Float32Array(Math.max(cn, 0)), cd = new Float32Array(Math.max(cn, 0));
+function acCorrAll(cor, x, len, which) { // correlations of the `which` templates at every start of x[0..len)
+  const cn = len - cor.n1 + 1, cc = [0, 1, 2, 3].map(() => new Float32Array(Math.max(cn, 0)));
   for (let s = 0; s < cn; s += cor.hop) {
     const m = Math.min(cor.hop, cn - s);
-    cor.forward(x, s, len, m); cor.inverse(0, cu, s, m); cor.inverse(1, cd, s, m);
+    cor.forward(x, s, len, m); for (const w of which) cor.inverse(w, cc[w], s, m);
   }
-  return { cu, cd, cn };
+  return { cc, cn };
 }
 
 const AC_WAIT = 0, AC_MORE = 1;
@@ -819,7 +827,7 @@ class AcousticRx {
   constructor(sr) { this.sr = sr; this.cor = ChirpCorrelator.get(sr); this.cap = 0; this.out = []; this._init(); }
   _init() {
     this.buf = new Float32Array(1 << 16); this.cs = new Float64Array((1 << 16) + 1);
-    this.cu = new Float32Array(1 << 16); this.cd = new Float32Array(1 << 16);
+    this.cc = [0, 1, 2, 3].map(() => new Float32Array(1 << 16));
     this.n = 0; this.base = 0; this.cn = 0; this.lastSearch = 0; this.force = false; this.final = false;
     this.confirmed = false; this.kind = 'up'; this.s0 = 0; this.nbytes = 0;
     this.gen = this._run();
@@ -830,7 +838,7 @@ class AcousticRx {
     let cap = this.buf.length; while (cap < need) cap *= 2;
     const cp = (A, T, len) => { const a = new T(len); a.set(A.subarray(0, Math.min(A.length, len))); return a; };
     this.buf = cp(this.buf, Float32Array, cap); this.cs = cp(this.cs, Float64Array, cap + 1);
-    this.cu = cp(this.cu, Float32Array, cap); this.cd = cp(this.cd, Float32Array, cap);
+    this.cc = this.cc.map(a => cp(a, Float32Array, cap));
   }
   _drop(cut) { // discard the first `cut` buffered samples
     cut = Math.min(cut, this.n); if (cut <= 0) return;
@@ -838,7 +846,7 @@ class AcousticRx {
     buf.copyWithin(0, cut, n);
     for (let i = 0; i <= n - cut; i++) cs[i] = cs[i + cut] - c0;
     const valid = Math.min(this.cn, n);
-    this.cu.copyWithin(0, cut, Math.max(cut, valid)); this.cd.copyWithin(0, cut, Math.max(cut, valid));
+    for (const a of this.cc) a.copyWithin(0, cut, Math.max(cut, valid));
     this.cn = Math.max(0, this.cn - cut); this.lastSearch = Math.max(0, this.lastSearch - cut);
     this.base += cut; this.n -= cut;
   }
@@ -867,7 +875,7 @@ class AcousticRx {
     const n1 = this.cor.n1, cn = this.cn;
     let bestRaw = 0, best = null;
     for (const kind of AC_CHIRP_ORDER) {
-      const got = acScores(this.cu, this.cd, this.cs, cn, kind, n1);
+      const got = acScores(this.cc, this.cs, cn, kind, n1);
       if (!got) continue;
       let bi = 0, bv = -1;
       for (let i = 0; i < got.raw.length; i++) {
@@ -899,10 +907,20 @@ class AcousticRx {
       out[outRow * AC_TONES + k] = Math.sqrt(re * re + im * im);
     }
   }
-  _readHeader(p) {
-    const t = this._tables(p, 1); this._fillTables(t, AC_TONES);
+  _headerScore(p, ratio) { // summed power of the strongest tone per group in the header symbols
+    const t = this._tables(p, ratio); this._fillTables(t, AC_TONES);
+    const mags = new Float64Array(AC_NHEADER * AC_TONES); let sc = 0;
+    for (let r = 0; r < AC_NHEADER; r++) this._symbolMags(t, p, ratio, AC_NTRAIN + r, mags, r);
+    for (let r = 0; r < AC_NHEADER; r++) for (let g = 0; g < AC_GROUPS; g++) {
+      let m = 0; for (let k = 0; k < AC_GSIZE; k++) { const v = mags[r * AC_TONES + g * AC_GSIZE + k]; if (v > m) m = v; }
+      sc += m * m;
+    }
+    return sc;
+  }
+  _readHeader(p, ratio) {
+    const t = this._tables(p, ratio); this._fillTables(t, AC_TONES);
     const mags = new Float64Array((AC_NTRAIN + AC_NHEADER) * AC_TONES);
-    for (let r = 0; r < AC_NTRAIN + AC_NHEADER; r++) this._symbolMags(t, p, 1, r, mags, r);
+    for (let r = 0; r < AC_NTRAIN + AC_NHEADER; r++) this._symbolMags(t, p, ratio, r, mags, r);
     const eq = acEqualise(mags), tone = new Float64Array(AC_TONES);
     for (let r = AC_NTRAIN; r < AC_NTRAIN + AC_NHEADER; r++) for (let k = 0; k < AC_TONES; k++) tone[k] += eq[r * AC_TONES + k];
     const nib = [];
@@ -913,14 +931,14 @@ class AcousticRx {
     return acParseHeader(nib);
   }
   _clockRatio(p, endNom) { // rx samples per tx sample from the end chirp (1 if not found)
-    const sr = this.sr, n1 = this.cor.n1, n = n1 * (p.chirp === 'updown' ? 2 : 1);
+    const sr = this.sr, n1 = this.cor.n1, n = n1 * AC_PARTS[p.chirp].length;
     const slack = Math.floor(AC_MAX_DRIFT * endNom) + pyRound(0.02 * sr);
     const lo = Math.floor(this.s0 + endNom - slack) - this.base, hi = Math.min(Math.floor(this.s0 + endNom + slack) + n - this.base, this.n);
     const loC = Math.max(lo, 0), len = hi - loC;
     if (len < n + 8) return 1;
     const seg = this.buf.subarray(loC, hi), cs = new Float64Array(len + 1);
     for (let i = 0; i < len; i++) cs[i + 1] = cs[i] + seg[i] * seg[i];
-    const { cu, cd, cn } = acCorrAll(this.cor, seg, len), got = acScores(cu, cd, cs, cn, p.chirp, n1);
+    const { cc, cn } = acCorrAll(this.cor, seg, len, AC_PARTS[p.chirp].map(k => AC_PART_IDX[k])), got = acScores(cc, cs, cn, p.chirp, n1);
     if (!got) return 1;
     let bi = 0; for (let i = 1; i < got.score.length; i++) if (got.score[i] > got.score[bi]) bi = i;
     if (got.score[bi] < AC_END_THRESHOLD) return 1;
@@ -938,8 +956,7 @@ class AcousticRx {
         if (avail >= cor.hop || (this.final && avail > 0)) {
           const m = Math.min(cor.hop, avail), s = this.cn;
           cor.forward(this.buf, s, this.n, m); yield AC_MORE;
-          cor.inverse(0, this.cu, s, m); yield AC_MORE;
-          cor.inverse(1, this.cd, s, m);
+          for (let w = 0; w < 4; w++) { cor.inverse(w, this.cc[w], s, m); if (w < 3) yield AC_MORE; }
           this.cn += m; yield AC_MORE;
           continue;
         }
@@ -965,7 +982,16 @@ class AcousticRx {
       const p = AC_PARAMS[AC_SPEED_BY_CHIRP[this.kind]], [per, tTr] = acTimeline(p);
       const periodS = per * sr, tTrainS = tTr * sr;
       while (this.base + this.n < this.s0 + tTrainS + (AC_NTRAIN + AC_NHEADER) * periodS && !this.final) yield AC_WAIT;
-      const nbytes = this._readHeader(p);
+      let hr = 1; // ultra modes: the tone comb is too tight to read the header at the wrong clock ratio
+      if (p.ultra) {
+        let best = -1; const steps = Math.round(AC_RATIO_RANGE / AC_RATIO_STEP);
+        for (let i = -steps; i <= steps; i++) {
+          const r = 1 + AC_RATIO_STEP * i, sc = this._headerScore(p, r);
+          if (sc > best) { best = sc; hr = r; }
+          yield AC_MORE;
+        }
+      }
+      const nbytes = this._readHeader(p, hr);
       if (!nbytes) { // false trigger: skip this chirp and keep searching
         this._drop(this.s0 + pyRound(0.5 * AC_CHIRP_S * sr) - this.base);
         this.force = true; yield AC_MORE; continue;
@@ -973,7 +999,7 @@ class AcousticRx {
       this.nbytes = nbytes; this.confirmed = true;
       const nSym = AC_NTRAIN + AC_NHEADER + acNSymbols(nbytes);
       const endNom = tTrainS + nSym * periodS + AC_GAP_S * sr;
-      const chirpN = n1 * (p.chirp === 'updown' ? 2 : 1);
+      const chirpN = n1 * AC_PARTS[p.chirp].length;
       const waitUntil = this.s0 + Math.floor(endNom * (1 + AC_MAX_DRIFT) + chirpN + 0.05 * sr);
       while (this.base + this.n < waitUntil && !this.final) yield AC_WAIT;
       const ratio = this._clockRatio(p, endNom); yield AC_MORE;

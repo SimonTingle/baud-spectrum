@@ -37,8 +37,9 @@ class _Demod(Protocol):
 def mode_from(cfg_mode: str, speed: str) -> Mode:
     """Map the configured mode name and spectrum speed to a :class:`Mode`.
 
-    ``cfg_mode`` is ``afsk``, ``ultrasonic``, ``acoustic`` (``speed`` ``fast``, ``balanced``
-    or ``robust``; a Spectrum speed name selects ``balanced``) or anything else
+    ``cfg_mode`` is ``afsk``, ``ultrasonic``, ``acoustic`` (``speed`` ``fast``, ``balanced``,
+    ``robust``, ``ultra-fast`` or ``ultra-robust``; a Spectrum speed name selects
+    ``balanced``) or anything else
     (``spectrum``/``auto``), which selects the Spectrum modem at ``speed`` (``rom``,
     ``turbo`` or ``hyper``).
     """
@@ -48,6 +49,8 @@ def mode_from(cfg_mode: str, speed: str) -> Mode:
             "fast": Mode.ACOUSTIC_FAST,
             "balanced": Mode.ACOUSTIC_BALANCED,
             "robust": Mode.ACOUSTIC_ROBUST,
+            "ultra-fast": Mode.ACOUSTIC_ULTRA_FAST,
+            "ultra-robust": Mode.ACOUSTIC_ULTRA_ROBUST,
         }
         return by_acoustic.get(speed.lower(), Mode.ACOUSTIC_BALANCED)
     if name == "afsk":
