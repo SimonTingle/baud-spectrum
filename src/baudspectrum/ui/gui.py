@@ -34,9 +34,12 @@ def _mode_for(cfg: Config) -> Mode:
         return Mode.ULTRASONIC
     speed = cfg.speed.lower()
     if name == "acoustic":
-        return {"fast": Mode.ACOUSTIC_FAST, "robust": Mode.ACOUSTIC_ROBUST}.get(
-            speed, Mode.ACOUSTIC_BALANCED
-        )
+        return {
+            "fast": Mode.ACOUSTIC_FAST,
+            "robust": Mode.ACOUSTIC_ROBUST,
+            "ultra-fast": Mode.ACOUSTIC_ULTRA_FAST,
+            "ultra-robust": Mode.ACOUSTIC_ULTRA_ROBUST,
+        }.get(speed, Mode.ACOUSTIC_BALANCED)
     if speed == "rom":
         return Mode.SPECTRUM_ROM
     if speed == "hyper":

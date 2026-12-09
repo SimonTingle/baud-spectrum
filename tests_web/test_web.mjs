@@ -30,7 +30,9 @@ const CASES = [
   { type: 'wifi', text: 'WIFI:T:WPA;S:TESTNET;P:hunter2;;', expect: 'TESTNET' },
   { type: 'vcard', text: 'BEGIN:VCARD\nVERSION:3.0\nFN:ADA LOVELACE\nEND:VCARD', expect: 'ADA LOVELACE' },
   // Acoustic burst (chirp sync, 64-tone MFSK) played with 1 s of silence around it.
-  { type: 'text', key: 'acoustic', mode: 'acoustic_balanced', text: 'hello acoustic', expect: 'hello acoustic' }
+  { type: 'text', key: 'acoustic', mode: 'acoustic_balanced', text: 'hello acoustic', expect: 'hello acoustic' },
+  // Near-ultrasonic acoustic burst (18.5-21 kHz).
+  { type: 'text', key: 'acoustic_ultra', mode: 'acoustic_ultra_fast', text: 'hello ultra', expect: 'hello ultra' }
 ];
 
 const failures = [];
@@ -188,7 +190,7 @@ async function modeSelectCheck(page) {
     value: document.getElementById('enc-mode').value
   }));
   const modes = BS.MODES || {};
-  const acoustic = ['acoustic_fast', 'acoustic_balanced', 'acoustic_robust'];
+  const acoustic = ['acoustic_fast', 'acoustic_balanced', 'acoustic_robust', 'acoustic_ultra_fast', 'acoustic_ultra_robust'];
   const expectValues = ['rom', 'turbo', 'hyper', 'afsk', 'ultrasonic'].concat(acoustic.filter((m) => m in modes));
   const expectDefault = 'acoustic_balanced' in modes ? 'acoustic_balanced' : 'rom';
   check(JSON.stringify([...got.values].sort()) === JSON.stringify([...expectValues].sort()),

@@ -45,6 +45,8 @@ Two other modems are included: a Bell 202 style AFSK, and an ultrasonic FSK (18 
 | `ACOUSTIC_FAST` | Speaker → mic, close range | 64-tone MFSK, chirp sync, guard intervals | about 71 bytes/s |
 | `ACOUSTIC_BALANCED` | Speaker → mic (web default) | same, longer symbols | about 35 bytes/s |
 | `ACOUSTIC_ROBUST` | Speaker → mic, echoey rooms | same, longest symbols | about 17 bytes/s |
+| `ACOUSTIC_ULTRA_FAST` | Speaker → mic, near-silent | same design at 18.5–21 kHz | about 55 bytes/s |
+| `ACOUSTIC_ULTRA_ROBUST` | Speaker → mic, near-silent | same, longer symbols | about 26 bytes/s |
 | `SPECTRUM_ROM` | Cable / WAV only | Spectrum pulse, original speed | about 1.36 kbit/s |
 | `SPECTRUM_TURBO` | Cable / WAV only | Spectrum pulse, 2x (CLI default) | about 2.73 kbit/s |
 | `SPECTRUM_HYPER` | Cable / WAV only | Spectrum pulse, 3x | about 4.09 kbit/s |

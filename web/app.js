@@ -16,7 +16,7 @@
   };
   var VCARD_KEYS = ['FN', 'TEL', 'EMAIL', 'ORG', 'URL', 'NOTE'];
   var ENC_SR = 44100;
-  var ACOUSTIC = ['acoustic_fast', 'acoustic_balanced', 'acoustic_robust'];
+  var ACOUSTIC = ['acoustic_fast', 'acoustic_balanced', 'acoustic_robust', 'acoustic_ultra_fast', 'acoustic_ultra_robust'];
   var ACOUSTIC_DEFAULT = 'acoustic_balanced';
   var REC_SECONDS = 20;
   var LOG_MAX = 100;

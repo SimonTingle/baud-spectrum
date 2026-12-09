@@ -140,12 +140,13 @@ print(f.mode.name, f.ptype, pl.decode(f.ptype, f.payload).text.replace('\\n', '|
 }
 
 // ---- acoustic modes (docs/protocol.md section 12) ----
-const AC = ['fast', 'balanced', 'robust'];
+const AC = ['fast', 'balanced', 'robust', 'ultra_fast', 'ultra_robust'];
+const AC_ID = { fast: 5, balanced: 6, robust: 7, ultra_fast: 8, ultra_robust: 9 };
 const AC_TEXT = 'Acoustic modem test: the quick brown fox jumps over the lazy dog 0123456789.';
 {
   for (const sp of AC) for (const sr of [44100, 48000]) {
     const r = BS.decodeBuffer(BS.encodeMessage('text', AC_TEXT, 'acoustic_' + sp, sr), sr);
-    check(r, 'text', AC_TEXT); assert.equal(r.modeName, 'acoustic_' + sp); assert.equal(r.mode, { fast: 5, balanced: 6, robust: 7 }[sp]);
+    check(r, 'text', AC_TEXT); assert.equal(r.modeName, 'acoustic_' + sp); assert.equal(r.mode, AC_ID[sp]);
     ok(`js roundtrip acoustic_${sp} @${sr}`);
   }
   for (const type of Object.keys(SAMPLES)) {
@@ -182,19 +183,25 @@ from baudspectrum.codec import framing, payload as pl
 from baudspectrum.codec.types import Mode, PayloadType
 from baudspectrum.modem import acoustic
 d, text = sys.argv[1], sys.argv[2]
-M = {'fast': Mode.ACOUSTIC_FAST, 'balanced': Mode.ACOUSTIC_BALANCED, 'robust': Mode.ACOUSTIC_ROBUST}
+M = {'fast': Mode.ACOUSTIC_FAST, 'balanced': Mode.ACOUSTIC_BALANCED, 'robust': Mode.ACOUSTIC_ROBUST,
+     'ultra_fast': Mode.ACOUSTIC_ULTRA_FAST, 'ultra_robust': Mode.ACOUSTIC_ULTRA_ROBUST}
 pay = pl.encode(pl.Payload(PayloadType.TEXT, text))
 lead = np.zeros(int(0.4 * 44100), np.float32)
 for s, mode in M.items():
     x = modem.transmit(pay, mode, PayloadType.TEXT)
     sf.write(f'{d}/ac_{s}.wav', x, 44100)
     np.asarray(x, dtype='<f4').tofile(f'{d}/ac_{s}.f32')
-    rt, drr = (0.2, 10) if s == 'fast' else (0.3, 6)
-    sf.write(f'{d}/ac_{s}_room.wav', room_sim.room(np.concatenate([lead, x]), rt, drr, snr_db=20, seed=1), 44100)
+    rt, drr = (0.2, 10) if s in ('fast', 'ultra_fast') else (0.3, 6)
+    hf = s.startswith('ultra')
+    sf.write(f'{d}/ac_{s}_room.wav', room_sim.room(np.concatenate([lead, x]), rt, drr, snr_db=20, seed=1, hf=hf), 44100)
     if s != 'fast':
         sf.write(f'{d}/ac_{s}_48k.wav', signal.resample_poly(x, 160, 147).astype(np.float32), 48000)
-fr = framing.build(pay, Mode.ACOUSTIC_BALANCED, PayloadType.TEXT)
-np.asarray(acoustic.modulate(fr, 'balanced', 48000), dtype='<f4').tofile(f'{d}/ac_balanced_48k_enc.f32')
+    if hf:
+        for tag, ppm in (('clock', 1000), ('clockneg', -1000)):
+            sf.write(f'{d}/ac_{s}_{tag}.wav', room_sim.room(np.concatenate([lead, x]), 0.1, 10, snr_db=30, seed=2, clock_ppm=ppm, hf=True), 44100)
+for s, speed in (('balanced', 'balanced'), ('ultra_fast', 'ultra-fast'), ('ultra_robust', 'ultra-robust')):
+    fr = framing.build(pay, acoustic.PARAMS[speed].mode, PayloadType.TEXT)
+    np.asarray(acoustic.modulate(fr, speed, 48000), dtype='<f4').tofile(f'{d}/ac_{s}_48k_enc.f32')
 x = modem.transmit(pay, Mode.ACOUSTIC_BALANCED, PayloadType.TEXT)
 sf.write(f'{d}/ac_balanced_clock.wav', room_sim.room(np.concatenate([lead, x]), 0.1, 10, snr_db=30, seed=2, clock_ppm=1000), 44100)
 `;
@@ -207,25 +214,32 @@ sf.write(f'{d}/ac_balanced_clock.wav', room_sim.room(np.concatenate([lead, x]), 
     assert.ok(md < 1e-4, `acoustic_${sp} max diff ${md}`);
     ok(`js encode matches python waveform acoustic_${sp} (max diff ${md.toExponential(1)})`);
   }
-  { const ref = f32(path.join(dir, 'ac_balanced_48k_enc.f32')), mine = BS.encodeMessage('text', AC_TEXT, 'acoustic_balanced', 48000);
+  for (const sp of ['balanced', 'ultra_fast', 'ultra_robust']) {
+    const ref = f32(path.join(dir, `ac_${sp}_48k_enc.f32`)), mine = BS.encodeMessage('text', AC_TEXT, 'acoustic_' + sp, 48000);
     assert.equal(mine.length, ref.length);
     let md = 0; for (let i = 0; i < ref.length; i++) md = Math.max(md, Math.abs(ref[i] - mine[i]));
-    assert.ok(md < 1e-4, `48k max diff ${md}`); ok('js encode matches python waveform acoustic_balanced @48000'); }
+    assert.ok(md < 1e-4, `48k max diff ${md}`); ok(`js encode matches python waveform acoustic_${sp} @48000`);
+  }
   for (const sp of AC) {
     const { x, sr } = readWav(path.join(dir, `ac_${sp}.wav`));
     const r = BS.decodeBuffer(x, sr); check(r, 'text', AC_TEXT); assert.equal(r.modeName, 'acoustic_' + sp);
     ok(`python wav acoustic_${sp} decodes in JS`);
   }
-  for (const [sp, name] of [['fast', 'room RT60 0.2 / DRR +10 / SNR 20'], ['balanced', 'room RT60 0.3 / DRR +6 / SNR 20'], ['robust', 'room RT60 0.3 / DRR +6 / SNR 20']]) {
+  for (const [sp, name] of [['fast', 'room RT60 0.2 / DRR +10 / SNR 20'], ['balanced', 'room RT60 0.3 / DRR +6 / SNR 20'], ['robust', 'room RT60 0.3 / DRR +6 / SNR 20'],
+    ['ultra_fast', 'hf room RT60 0.2 / DRR +10 / SNR 20'], ['ultra_robust', 'hf room RT60 0.3 / DRR +6 / SNR 20']]) {
     const { x, sr } = readWav(path.join(dir, `ac_${sp}_room.wav`));
     check(BS.decodeBuffer(x, sr), 'text', AC_TEXT); ok(`acoustic_${sp} under ${name}`);
   }
-  for (const sp of ['balanced', 'robust']) {
+  for (const sp of ['balanced', 'robust', 'ultra_fast', 'ultra_robust']) {
     const { x, sr } = readWav(path.join(dir, `ac_${sp}_48k.wav`)); assert.equal(sr, 48000);
     check(BS.decodeBuffer(x, sr), 'text', AC_TEXT); ok(`acoustic_${sp} python wav resampled to 48 kHz`);
   }
   { const { x, sr } = readWav(path.join(dir, 'ac_balanced_clock.wav'));
     check(BS.decodeBuffer(x, sr), 'text', AC_TEXT); ok('acoustic_balanced with +1000 ppm clock error (end-chirp ratio)'); }
+  for (const sp of ['ultra_fast', 'ultra_robust']) for (const tag of ['clock', 'clockneg']) {
+    const { x, sr } = readWav(path.join(dir, `ac_${sp}_${tag}.wav`));
+    check(BS.decodeBuffer(x, sr), 'text', AC_TEXT); ok(`acoustic_${sp} with ${tag === 'clock' ? '+' : '-'}1000 ppm clock error (header ratio search)`);
+  }
   const rx2 = `
 import sys, soundfile as sf
 from baudspectrum import modem
@@ -266,7 +280,8 @@ print(f.mode.name, pl.decode(f.ptype, f.payload).text)
     ok(`StreamDecoder 1024-chunks ${mode}/${type} fires once`);
   }
   { // acoustic bursts through the live decoder: 1024- and 128-sample chunks, 44.1 and 48 kHz
-    for (const [sp, chunk, sr] of [['fast', 1024, SR], ['balanced', 1024, SR], ['robust', 1024, SR], ['balanced', 128, SR], ['balanced', 1024, 48000], ['robust', 128, 48000]]) {
+    for (const [sp, chunk, sr] of [['fast', 1024, SR], ['balanced', 1024, SR], ['robust', 1024, SR], ['balanced', 128, SR], ['balanced', 1024, 48000], ['robust', 128, 48000],
+      ['ultra_fast', 1024, SR], ['ultra_robust', 1024, SR], ['ultra_fast', 128, 48000], ['ultra_robust', 1024, 48000]]) {
       const x = BS.encodeMessage('text', AC_TEXT, 'acoustic_' + sp, sr);
       const lead = sr * 1, all = new Float32Array(lead + x.length + sr * 2);
       all.set(x, lead);
