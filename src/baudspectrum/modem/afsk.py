@@ -69,8 +69,11 @@ class FSKDemod:
         space: float,
         baud: float,
         sync: bytes = SYNC,
+        clock_gain: float = 0.0,
     ) -> None:
         self.sr = sr
+        self._clock_gain = clock_gain  # > 0: nudge the bit clock on in-byte transitions
+        self._prev_mark = True
         self._sps = sr / baud
         self._win = max(2, round(self._sps))
         self._mark = mark
@@ -113,15 +116,18 @@ class FSKDemod:
         energy = (sums.real**2 + sums.imag**2).astype(np.float64)
         return energy, full[len(full) - (self._win - 1) :]
 
+    def _metrics(self, x: NDArray[np.float64]) -> tuple[list[float], list[float]]:
+        """Per-sample soft decision (``> 0`` is mark) and carrier energy for ``x``."""
+        em, self._tail_m = self._correlate(x, self._mark, self._tail_m)
+        es, self._tail_s = self._correlate(x, self._space, self._tail_s)
+        return (em - es).tolist(), np.maximum(em, es).tolist()
+
     def feed(self, chunk: np.ndarray) -> list[bytes]:
         x = np.asarray(chunk, dtype=np.float64).ravel()
         out: list[bytes] = []
         if x.size == 0:
             return out
-        em, self._tail_m = self._correlate(x, self._mark, self._tail_m)
-        es, self._tail_s = self._correlate(x, self._space, self._tail_s)
-        d_list = (em - es).tolist()
-        e_list = np.maximum(em, es).tolist()
+        d_list, e_list = self._metrics(x)
         self._n += x.size
         n = self._n - x.size
         sps = self._sps
@@ -136,6 +142,12 @@ class FSKDemod:
                 self._nocar += 1
                 if self._nocar == self._loss_n:
                     self._end(out)
+            if self._clock_gain and is_mark != self._prev_mark and self._state == _BITS:
+                # A bit edge is expected half a bit before the next sample instant.
+                err = n - (self._next_t - sps / 2.0)
+                if -sps / 2.0 < err < sps / 2.0:
+                    self._next_t += self._clock_gain * err
+            self._prev_mark = is_mark
             if self._state == _WAIT:
                 if not car:
                     self._mark_run = 0.0
