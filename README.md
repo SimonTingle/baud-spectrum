@@ -1,10 +1,10 @@
 # baud-spectrum
 
-Encode a web address as tape-style audio. Play it from any device, and a computer listening on its microphone decodes the address and opens it in the browser.
+Encode a web address (or other short text) as tape-style audio. Play it from any device, and a computer listening on its microphone decodes it. A URL is opened in the browser after you confirm it.
 
 ## The retro idea
 
-Home computers of the early 1980s saved programs to ordinary cassette tape. A ZX Spectrum loaded them with a pilot tone, a sync pulse, and pulse-width-coded bits. baud-spectrum uses the same pulse format to carry a URL. The audio sounds like a Spectrum loading a tape.
+Home computers of the early 1980s saved programs to ordinary cassette tape. A ZX Spectrum loaded them with a pilot tone, a sync pulse, and pulse-width-coded bits. baud-spectrum uses the same pulse format to carry a payload. The audio sounds like a Spectrum loading a tape.
 
 Two other modems are included: a Bell 202 style AFSK, and an ultrasonic FSK (18 to 19.5 kHz) that is hard for most people to hear.
 
@@ -18,15 +18,16 @@ Two other modems are included: a Bell 202 style AFSK, and an ultrasonic FSK (18 
 | `AFSK` | Bell 202, 1200 baud, mark 1200 Hz, space 2200 Hz | 1200 baud |
 | `ULTRASONIC` | FSK, 600 baud, mark 18000 Hz, space 19500 Hz | 600 baud |
 
-- **Integrity**: Reed-Solomon RS(255,223) with 32 parity bytes per block, CRC-16/CCITT-FALSE, and a magic/version/mode header.
+- **Typed payloads (protocol v2)**: URL, TEXT, WIFI (`WIFI:T:...;S:...;P:...;;`) and VCARD (vCard 3.0). Only URLs are ever opened. The others are shown and logged. See [docs/protocol.md](docs/protocol.md).
+- **Integrity**: Reed-Solomon RS(255,223) with 32 parity bytes per block, CRC-16/CCITT-FALSE, and a magic/version/mode/type header. Protocol v1 frames still decode.
+- **Size limits**: URLs up to 256 characters after validation. Other types up to 1024 bytes of UTF-8.
 - **Compact URLs**: common fragments (`https://www.`, `.com/`, `index.html`, and others) are sent as single bytes.
 - **Double burst**: each transmission is sent twice. The receiver uses the first copy that passes CRC.
 - **Auto-detect**: the listener recognises the mode from the pilot tone.
 - **Strict validation**: only `http` and `https` URLs with plain hostnames are accepted. See [docs/security.md](docs/security.md).
 - **Trust on first use**: the first URL on each domain asks for confirmation, then opens silently.
-- **Interfaces**: a Rich terminal UI and a tkinter GUI. The web decoder runs in any browser.
-- **Tape export**: TAP, TZX and CDT files for real hardware or emulators.
-- **Web decoder**: `web/index.html` decodes WAV recordings or listens on the microphone, with no install.
+- **Interfaces**: a Rich terminal UI, a tkinter GUI, and the [web app](#web-app).
+- **Tape export**: TAP, TZX and CDT files for real hardware or emulators (Spectrum modes).
 
 The CLI (`encode`, `listen`, `install-autostart`) is implemented, including a headless `listen --daemon` that opens only trusted domains. See [docs/usage.md](docs/usage.md).
 
@@ -76,30 +77,46 @@ The same work from the command line:
 
 ```sh
 baudspectrum encode "https://example.com/" --out hello.wav
+baudspectrum encode "Hello from tape" --type text --out hello.wav
+baudspectrum encode "WIFI:T:WPA;S:Home;P:secret;;" --type wifi --out wifi.wav
 baudspectrum listen              # terminal UI; add --gui for the window
 ```
 
+`--type` is `url` (default), `text`, `wifi` or `vcard`. `--mode` selects `spectrum`, `afsk` or `ultrasonic`.
+
 Listening mode and speed are set in the config file (`mode`, `speed`); see [config.example.yaml](config.example.yaml).
+
+## Web app
+
+The web app lives in `web/` and runs in any modern browser with no install and no build step. It is plain static files: `index.html`, `style.css`, `core.js` (the DSP and codec, shared with Python by cross-checked tests) and `app.js` (the DOM).
+
+- **Listen**: one tap on "TAP TO LISTEN" starts the microphone and keeps listening. Echo cancellation, noise suppression and auto gain are turned off so the tape signal is not altered.
+- **Live visuals**: bars, scope or stripes, chosen from the menu and remembered. A mode and level meter is always shown.
+- **Log**: decoded messages, newest first, kept in local storage (last 100). Clear and copy buttons.
+- **Decoded items**: URLs are shown as a link and need confirmation before they open; trusted domains are remembered. Text is shown as plain text. WIFI shows the SSID, authentication type and password, and takes no action. VCARD shows its fields and can be downloaded as `.vcf`.
+- **QR code**: a QR code of the decoded URL, generated in the page.
+- **Feedback**: a beep and a short vibration on each successful decode.
+- **WAV drop zone**: drop a recording on the page to decode it.
+- **Encode tab**: choose type, text and mode, then play the audio or download it as WAV.
+- **Deploy**: intended to publish `web/` to GitHub Pages. The workflow is not yet in the repository.
+
+Tests: `node web/test_core.mjs` (needs Python with `baudspectrum` installed for the cross-checks).
 
 ## Robustness
 
-Measured with `sim.degrade` on one 61-character URL (26-byte payload), 10 seeds per cell. SNR is measured over the whole clip, including the pilot.
+Spectrum modes are checked with `sim.degrade` (white noise at a given SNR, measured over the whole clip including the pilot, plus wow/flutter):
 
-| Mode | 12 dB, no wow | 12 dB, 1 % wow | 20 dB, 1 % wow |
-|------|---------------|----------------|----------------|
-| ROM | 9 / 10 | 10 / 10 | 10 / 10 |
-| TURBO | 10 / 10 | 10 / 10 | 10 / 10 |
-| HYPER | 9 / 10 | 10 / 10 | 10 / 10 |
-| AFSK | 10 / 10 | 10 / 10 | 10 / 10 |
-| ULTRASONIC | 10 / 10 | 0 / 10 | 0 / 10 |
+- `tests/test_spectrum_snr.py`: ROM, TURBO and HYPER decode 20 of 20 seeds at 12 dB SNR, with 0 % and 1 % wow.
+- `tests/test_noise_matrix.py`: round trips for all five modes at SNR 30, 20 and 14 dB, with 0, 1 and 3 % wow. Ultrasonic decodes at 14 dB with up to 3 % wow.
 
-Ultrasonic does not yet tolerate wow: it failed in a 3-seed check at 0.1 % wow. The Spectrum modes decode at 12 dB in most, but not all, trials. `pytest` covers clean round trips, and `tests/test_noise_matrix.py` round-trips the Spectrum modes and AFSK through SNR 14 to 30 dB and wow up to 3 %.
+`pytest` covers clean round trips. Run `pytest tests/test_noise_matrix.py` for the channel matrix.
 
 ## Documentation
 
-- [docs/protocol.md](docs/protocol.md): byte and timing specification.
+- [docs/protocol.md](docs/protocol.md): byte and timing specification, including payload types.
 - [docs/usage.md](docs/usage.md): CLI, configuration keys and Python API.
 - [docs/security.md](docs/security.md): validation, trust, rate limits and the threat model.
+- [docs/WEB_PLAN.md](docs/WEB_PLAN.md): web app design notes.
 - [config.example.yaml](config.example.yaml): every configuration key with its default.
 
 ## Licence
