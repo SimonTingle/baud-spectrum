@@ -11,7 +11,7 @@ if (!out) { console.error('usage: node deploy/build.mjs <outDir>'); process.exit
 const dst = path.resolve(out);
 fs.mkdirSync(dst, { recursive: true });
 
-const required = ['index.html', 'app.js', 'core.js', 'qr.js', 'style.css'];
+const required = ['index.html', 'app.js', 'core.js', 'qr.js', 'style.css', 'nojs.css'];
 const extra = /\.(png|svg|webmanifest|txt|xml|ico)$/;
 const files = new Set(required);
 for (const f of fs.readdirSync(src)) if (extra.test(f)) files.add(f);
@@ -19,6 +19,8 @@ for (const f of files) {
   if (!fs.existsSync(path.join(src, f))) throw new Error('missing runtime file: web/' + f);
   fs.copyFileSync(path.join(src, f), path.join(dst, f));
 }
+// Well-known files (security.txt) live in a dot-directory; copy it whole.
+if (fs.existsSync(path.join(src, '.well-known'))) fs.cpSync(path.join(src, '.well-known'), path.join(dst, '.well-known'), { recursive: true });
 
 const hashes = {};
 function hashOf(name) {
@@ -43,4 +45,4 @@ let html = fs.readFileSync(path.join(dst, 'index.html'), 'utf8');
 html = html.replace(/<script\b[^>]*\ssrc="[^"]+"[^>]*>/g, (t) => rewrite(t, 'src'));
 html = html.replace(/<link\b[^>]*>/g, (t) => /rel="stylesheet"/.test(t) ? rewrite(t, 'href') : t);
 fs.writeFileSync(path.join(dst, 'index.html'), html);
-console.log('built ' + dst + ' (' + files.size + ' files)');
+console.log('built ' + dst + ' (' + files.size + ' files + .well-known/)');
