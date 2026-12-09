@@ -47,7 +47,8 @@
   function safeUrl(s) {
     try {
       var u = new URL(s);
-      return (u.protocol === 'https:' || u.protocol === 'http:') ? u : null;
+      // No userinfo (https://trusted.com@evil.com spoofing).
+      return ((u.protocol === 'https:' || u.protocol === 'http:') && !u.username && !u.password) ? u : null;
     } catch (e) { return null; }
   }
 
@@ -438,10 +439,11 @@
   function urlBody(text) {
     var u = safeUrl(text);
     if (!u) return el('p', { class: 'log-body' }, text);
-    var a = el('a', { class: 'log-link', href: u.href, rel: 'noopener noreferrer' }, text);
-    a.addEventListener('click', function (ev) {
-      ev.preventDefault();
-      openUrl(u.href);
+    // No href: middle-click / context-menu "open in new tab" would skip the first-visit confirm.
+    var a = el('a', { class: 'log-link', role: 'link', tabindex: '0' }, text);
+    a.addEventListener('click', function (ev) { ev.preventDefault(); openUrl(u.href); });
+    a.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') { ev.preventDefault(); openUrl(u.href); }
     });
     return a;
   }
@@ -494,7 +496,10 @@
     var base = (fn ? fn[1] : 'contact').replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 40) || 'contact';
     var btn = el('button', { class: 'btn log-download', type: 'button' }, 'DOWNLOAD .VCF');
     btn.addEventListener('click', function () {
-      downloadBlob(new Blob([text], { type: 'text/vcard' }), base + '.vcf');
+      // Rebuild from the fields shown above so the file holds nothing the user did not see.
+      var esc = function (v) { return v.replace(/\\/g, '\\\\').replace(/[,;]/g, '\\$&').replace(/\r?\n/g, '\\n'); };
+      var lines = ['BEGIN:VCARD', 'VERSION:3.0'].concat(fields.map(function (f) { return f[0] + ':' + esc(f[1]); }), ['END:VCARD']);
+      downloadBlob(new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/vcard' }), base + '.vcf');
     });
     var row = el('div', { class: 'btn-row' });
     row.appendChild(btn);

@@ -40,8 +40,9 @@ node tests_web/test_web.mjs
 The script serves `web/` on a free loopback port and generates WAV files for URL, text, WIFI and vCard messages. Each decode case launches a fresh browser with `--use-fake-device-for-media-stream --use-file-for-fake-audio-capture=<wav>`, because that flag is set at launch. It waits up to 20 seconds for the log to show the decoded text, and it fails on any page console error. A smoke test covers the Encode tab: PLAY and DOWNLOAD WAV. The URL case auto-accepts the confirm dialog, and `window.open` is stubbed. Requests to other origins are blocked. The listening-state screenshot is written to `tests_web/out/` (gitignored).
 
 ## Deploy with CapRover (Docker Swarm)
-The repo root has `captain-definition` pointing at `deploy/Dockerfile` (nginx:alpine serving `web/`; config in `deploy/nginx.conf`).
+The repo root has `captain-definition` pointing at `deploy/Dockerfile` (nginx:alpine serving the output of `node deploy/build.mjs`, not raw `web/`; config in `deploy/nginx.conf`).
 1. In CapRover create an app, enable **HTTPS** and **Force HTTPS** (browsers only allow the microphone on HTTPS).
 2. Deploy: `caprover deploy` from the repo root (or connect the GitHub repo/branch in the app's Deployment tab).
+`deploy/build.mjs <outDir>` (no deps) copies the runtime files, adds `integrity="sha384-..." crossorigin="anonymous"` to every local script/stylesheet and appends `?v=<8 hex of hash>`; it fails if a referenced file is missing. The page has no inline styles or scripts (strict CSP, no `'unsafe-inline'`); JS may set CSSOM styles (`el.style.x`) but never the `style` attribute.
 3. Container port is 80; health check path `/healthz`.
 `nginx.conf` sets a CSP, `Permissions-Policy: microphone=(self)` and no-cache on files. `tests_web/test_web.mjs` serves the page with these same headers, so a CSP change that breaks the app fails the browser test.

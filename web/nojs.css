@@ -1,0 +1,3 @@
+/* Loaded only when scripting is disabled. The boot overlay is removed by JavaScript,
+   so without it the overlay would cover the landing content for ever. */
+#boot { display: none; }

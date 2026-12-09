@@ -5,21 +5,152 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#000000">
-<title>BAUD SPECTRUM</title>
+<meta name="application-name" content="Baud Spectrum">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="index,follow,max-image-preview:large">
+<title>Baud Spectrum: URL to Audio Tape Loader, ZX Spectrum Modem</title>
+<meta name="description" content="Encode a URL, text, Wi-Fi or vCard as ZX Spectrum tape audio. Any microphone decodes it. Free and open source. Nothing leaves your browser.">
+<link rel="canonical" href="https://baud.simontingle.com/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Baud Spectrum">
+<meta property="og:title" content="Baud Spectrum: URL to Audio Tape Loader, ZX Spectrum Modem">
+<meta property="og:description" content="Encode a URL, text, Wi-Fi or vCard as ZX Spectrum tape audio. Any microphone decodes it. Free and open source.">
+<meta property="og:url" content="https://baud.simontingle.com/">
+<meta property="og:image" content="https://baud.simontingle.com/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Baud Spectrum: URL to tape to URL, shown as a ZX Spectrum tape loader screen">
+<meta property="og:locale" content="en_US">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Baud Spectrum: URL to Audio Tape Loader, ZX Spectrum Modem">
+<meta name="twitter:description" content="Encode a URL, text, Wi-Fi or vCard as ZX Spectrum tape audio. Any microphone decodes it. Free and open source.">
+<meta name="twitter:image" content="https://baud.simontingle.com/og-image.png">
+<meta name="twitter:image:alt" content="Baud Spectrum: URL to tape to URL, shown as a ZX Spectrum tape loader screen">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
 <link rel="stylesheet" href="style.css">
+<noscript><link rel="stylesheet" href="nojs.css"></noscript>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebApplication",
+      "@id": "https://baud.simontingle.com/#app",
+      "name": "Baud Spectrum",
+      "url": "https://baud.simontingle.com/",
+      "description": "Encode a URL, text, Wi-Fi or vCard as ZX Spectrum tape audio. Any microphone decodes it. Free and open source.",
+      "applicationCategory": "UtilitiesApplication",
+      "operatingSystem": "Any",
+      "browserRequirements": "Requires a modern web browser with microphone access for listening",
+      "isAccessibleForFree": true,
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      },
+      "image": "https://baud.simontingle.com/og-image.png",
+      "featureList": [
+        "Encode URLs, text, Wi-Fi network details and vCards as audio",
+        "ZX Spectrum ROM, turbo and hyper tape speeds",
+        "AFSK 1200 baud modem mode",
+        "Ultrasonic 600 baud modem mode",
+        "Decode audio from any microphone in the browser",
+        "WAV download and QR code for URLs",
+        "No cookies, no analytics, no third-party requests"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "@id": "https://baud.simontingle.com/#faq",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What does Baud Spectrum do?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "It turns a URL, short text, a Wi-Fi network or a vCard into audio that sounds like a ZX Spectrum loading a tape. Any phone or laptop microphone can listen to it and decode the message in the browser."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How long a message can it carry?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "A URL can be up to 256 bytes. Text, Wi-Fi and vCard payloads can be up to 1024 bytes of UTF-8."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does my audio leave my device?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. Recording, decoding and playback all happen in your browser tab. The page makes no third-party requests, sets no cookies and runs no analytics."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does a decoded link open automatically?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. A decoded URL is shown as a link, and nothing opens until you confirm. Confirming a domain trusts it for later visits, and that choice is stored only in your browser."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Which speed should I pick?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Spectrum ROM is the slowest mode. Turbo and hyper send the same data faster, so try ROM first if a faster mode does not decode in a noisy room."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "What are the AFSK and ultrasonic modes?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "AFSK is a 1200 baud tone modem in the style of Bell 202. Ultrasonic uses 18 kHz and 19.5 kHz tones at 600 baud, which most people cannot hear."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Do I need an account or an app?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. Open the page in a modern browser and allow microphone access. There is no account, no install and no sign-up."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Is it free and open source?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. It is free to use, and the source code is published on GitHub."
+          }
+        }
+      ]
+    }
+  ]
+}
+</script>
 </head>
 <body data-boot="on" data-tab="listen" data-visual="bars">
+
+<noscript><p class="noscript">This page needs JavaScript to record and decode audio. The explanation below works without it.</p></noscript>
 
 <!-- Boot screen: shown first, hidden by setting body[data-boot="off"] -->
 <div id="boot" class="boot" role="status" aria-live="polite">
   <pre class="boot-text">
-<span class="boot-line" style="--d:0s">BAUD SPECTRUM BASIC 2.0</span>
-<span class="boot-line" style="--d:0.3s">&#169; 1982 Sinclair Research Ltd</span>
+<span class="boot-line">BAUD SPECTRUM BASIC 2.0</span>
+<span class="boot-line">&#169; 1982 Sinclair Research Ltd</span>
 
-<span class="boot-line" style="--d:0.8s">RAM TOP 32768</span>
-<span class="boot-line" style="--d:1.1s">LOADING PROTOCOL V2 ....... OK</span>
-<span class="boot-line" style="--d:1.4s">TUNING SPECTRUM ........... OK</span>
-<span class="boot-line" style="--d:1.7s">&gt; <span class="boot-cursor">_</span></span>
+<span class="boot-line">RAM TOP 32768</span>
+<span class="boot-line">LOADING PROTOCOL V2 ....... OK</span>
+<span class="boot-line">TUNING SPECTRUM ........... OK</span>
+<span class="boot-line">&gt; <span class="boot-cursor">_</span></span>
   </pre>
   <div class="boot-stripes loading" aria-hidden="true"></div>
 </div>
@@ -56,7 +187,7 @@
 
       <div class="meter">
         <span id="mode-label" class="mode-label">NO SIGNAL</span>
-        <div id="level-meter" class="level-meter" role="meter" aria-label="Input level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="--level:0">
+        <div id="level-meter" class="level-meter" role="meter" aria-label="Input level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
           <span class="level-fill"></span>
         </div>
       </div>
@@ -65,14 +196,14 @@
         <canvas id="bars" class="vis vis-bars" width="512" height="160" aria-label="Spectrum bars"></canvas>
         <canvas id="scope" class="vis vis-scope" width="512" height="160" aria-label="Oscilloscope"></canvas>
         <div id="stripes" class="vis vis-stripes" aria-label="Stripe level">
-          <span class="vis-bar" style="--level:0"></span>
-          <span class="vis-bar" style="--level:0"></span>
-          <span class="vis-bar" style="--level:0"></span>
-          <span class="vis-bar" style="--level:0"></span>
-          <span class="vis-bar" style="--level:0"></span>
-          <span class="vis-bar" style="--level:0"></span>
-          <span class="vis-bar" style="--level:0"></span>
-          <span class="vis-bar" style="--level:0"></span>
+          <span class="vis-bar"></span>
+          <span class="vis-bar"></span>
+          <span class="vis-bar"></span>
+          <span class="vis-bar"></span>
+          <span class="vis-bar"></span>
+          <span class="vis-bar"></span>
+          <span class="vis-bar"></span>
+          <span class="vis-bar"></span>
         </div>
       </div>
 
@@ -151,6 +282,80 @@
   </footer>
 
 </div>
+
+<section class="landing" aria-labelledby="landing-title">
+  <h2 id="landing-title" class="sr-only">About Baud Spectrum</h2>
+
+  <nav class="landing-nav" aria-label="On this page">
+    <a href="#about">What it is</a>
+    <a href="#how">How it works</a>
+    <a href="#modes">Modes</a>
+    <a href="#privacy">Privacy</a>
+    <a href="#open-source">Open source</a>
+    <a href="#faq">FAQ</a>
+  </nav>
+
+  <section id="about" class="landing-section">
+    <h2>What it is</h2>
+    <p>Baud Spectrum is a URL to audio tape loader. It turns a web address, a short message, a Wi-Fi network or a contact card into the sound of a ZX Spectrum loading a tape. Any phone or laptop microphone can hear it, and the page decodes it in the browser.</p>
+  </section>
+
+  <section id="how" class="landing-section">
+    <h2>How it works</h2>
+    <ol>
+      <li>Type a URL, text, Wi-Fi details or a vCard in the ENCODE tab.</li>
+      <li>The app turns the message into tape-style audio: a pilot tone, a sync marker, then the data.</li>
+      <li>Play it through your speakers, or download it as a WAV file.</li>
+      <li>On another device, open the LISTEN tab and hold the microphone near the sound. The message is decoded and shown in the log.</li>
+    </ol>
+  </section>
+
+  <section id="modes" class="landing-section">
+    <h2>Modes</h2>
+    <ul>
+      <li>SPECTRUM ROM: pulses at the timing of the ZX Spectrum tape loader. The slowest mode.</li>
+      <li>SPECTRUM TURBO: the same pulses at twice the ROM speed.</li>
+      <li>SPECTRUM HYPER: the same pulses at three times the ROM speed.</li>
+      <li>AFSK: a 1200 baud tone modem in the style of Bell 202.</li>
+      <li>ULTRASONIC: 18 kHz and 19.5 kHz tones at 600 baud, above most people&#39;s hearing.</li>
+    </ul>
+  </section>
+
+  <section id="privacy" class="landing-section">
+    <h2>Privacy</h2>
+    <p>Your audio never leaves your browser. The page sets no cookies, runs no analytics and makes no third-party requests. Only a link you choose to open takes you to another site.</p>
+  </section>
+
+  <section id="open-source" class="landing-section">
+    <h2>Open source</h2>
+    <p>The code is free to read, change and reuse. Find it on <a href="https://github.com/SimonTingle/baud-spectrum">GitHub</a>, where you can also report issues.</p>
+  </section>
+
+  <section id="faq" class="landing-section">
+    <h2>FAQ</h2>
+    <h3>What does Baud Spectrum do?</h3>
+    <p>It turns a URL, short text, a Wi-Fi network or a vCard into audio that sounds like a ZX Spectrum loading a tape. Any phone or laptop microphone can listen to it and decode the message in the browser.</p>
+    <h3>How long a message can it carry?</h3>
+    <p>A URL can be up to 256 bytes. Text, Wi-Fi and vCard payloads can be up to 1024 bytes of UTF-8.</p>
+    <h3>Does my audio leave my device?</h3>
+    <p>No. Recording, decoding and playback all happen in your browser tab. The page makes no third-party requests, sets no cookies and runs no analytics.</p>
+    <h3>Does a decoded link open automatically?</h3>
+    <p>No. A decoded URL is shown as a link, and nothing opens until you confirm. Confirming a domain trusts it for later visits, and that choice is stored only in your browser.</p>
+    <h3>Which speed should I pick?</h3>
+    <p>Spectrum ROM is the slowest mode. Turbo and hyper send the same data faster, so try ROM first if a faster mode does not decode in a noisy room.</p>
+    <h3>What are the AFSK and ultrasonic modes?</h3>
+    <p>AFSK is a 1200 baud tone modem in the style of Bell 202. Ultrasonic uses 18 kHz and 19.5 kHz tones at 600 baud, which most people cannot hear.</p>
+    <h3>Do I need an account or an app?</h3>
+    <p>No. Open the page in a modern browser and allow microphone access. There is no account, no install and no sign-up.</p>
+    <h3>Is it free and open source?</h3>
+    <p>Yes. It is free to use, and the source code is published on GitHub.</p>
+  </section>
+
+</section>
+
+<footer class="landing-footer">
+  <p>Baud Spectrum. Free and open source. <a href="https://github.com/SimonTingle/baud-spectrum">Source on GitHub</a>.</p>
+</footer>
 
 <script src="core.js"></script>
 <script src="qr.js"></script>
