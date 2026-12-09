@@ -104,6 +104,9 @@
   function selectTab(name) {
     document.body.dataset.tab = name;
     ui.tabs.forEach(function (t) { t.setAttribute('aria-selected', String(t.dataset.tab === name)); });
+    // The encode panel ships with [hidden]; [hidden] beats the body[data-tab] CSS, so toggle it here.
+    $('panel-listen').hidden = name !== 'listen';
+    $('panel-encode').hidden = name !== 'encode';
   }
 
   function setVisual(v) {

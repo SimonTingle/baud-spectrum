@@ -1,6 +1,5 @@
 # Web app
 
-The web app in `web/` decodes and encodes in the browser. No build step, no CDN and no upload. It is a ZX Spectrum-styled page with a boot screen, then the app. Files: `index.html`, `shell.html`, `style.css`, `core.js` (DSP and codec, no DOM), `test_core.mjs`. The design is in `WEB_PLAN.md`. The security rules for typed payloads are in `security.md` section 9.
 
 ## Using the app
 
@@ -32,4 +31,10 @@ Core codec and DSP tests run in Node, with no browser needed:
 node web/test_core.mjs
 ```
 
-Playwright browser tests, in `tests_web/`, are not in the repository yet. When present, they run Chromium with a fake microphone (`--use-fake-device-for-media-stream --use-file-for-fake-audio-capture=<wav>`), serve `web/` with `python -m http.server`, and check that the log shows the decoded text.
+Browser tests, in `tests_web/test_web.mjs`, use Playwright with Chromium and a fake microphone. Playwright must be installed, and its Chromium must be available (for example, `PLAYWRIGHT_BROWSERS_PATH` set to an installed browser directory). Run them with:
+
+```sh
+node tests_web/test_web.mjs
+```
+
+The script serves `web/` on a free loopback port and generates WAV files for URL, text, WIFI and vCard messages. Each decode case launches a fresh browser with `--use-fake-device-for-media-stream --use-file-for-fake-audio-capture=<wav>`, because that flag is set at launch. It waits up to 20 seconds for the log to show the decoded text, and it fails on any page console error. A smoke test covers the Encode tab: PLAY and DOWNLOAD WAV. The URL case auto-accepts the confirm dialog, and `window.open` is stubbed. Requests to other origins are blocked. The listening-state screenshot is written to `tests_web/out/` (gitignored).
