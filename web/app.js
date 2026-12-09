@@ -131,7 +131,7 @@
   var shared = null;
   function sharedCtx() {
     if (!shared) shared = new (audioCtxClass())();
-    if (shared.state === 'suspended') shared.resume().catch(function () {});
+    if (shared.state !== 'running') shared.resume().catch(function () {});
     return shared;
   }
 
@@ -705,17 +705,27 @@
     ui.encType.addEventListener('change', refreshEncode);
     ui.encText.addEventListener('input', refreshEncode);
 
+    // Playback uses an <audio> element with a WAV blob rather than Web Audio: it starts
+    // reliably on the first tap (no suspended/interrupted AudioContext to resume), plays even
+    // when the iPhone ring/silent switch is on, and is not routed to the earpiece while the
+    // microphone is open. A second tap while playing stops it.
+    var player = null, playerUrl = null;
+    function stopPlayback() {
+      if (player) { player.pause(); player.removeAttribute('src'); player.load(); player = null; }
+      if (playerUrl) { URL.revokeObjectURL(playerUrl); playerUrl = null; }
+      ui.encPlay.textContent = 'PLAY';
+    }
     ui.encPlay.addEventListener('click', function () {
+      if (player) { stopPlayback(); setStatus('STOPPED'); return; }
       var samples;
       try { samples = encodeSamples(); } catch (err) { encodeError(err); return; }
-      var ctx = sharedCtx();
-      var buf = ctx.createBuffer(1, samples.length, ENC_SR);
-      buf.copyToChannel(samples, 0);
-      var src = ctx.createBufferSource();
-      src.buffer = buf;
-      src.connect(ctx.destination);
-      src.start();
+      playerUrl = URL.createObjectURL(new Blob([BS.toWav(samples, ENC_SR)], { type: 'audio/wav' }));
+      player = new Audio(playerUrl);
+      player.addEventListener('ended', function () { stopPlayback(); setStatus('DONE'); });
+      ui.encPlay.textContent = 'STOP';
       setStatus('PLAYING');
+      var p = player.play();
+      if (p && p.catch) p.catch(function (err) { stopPlayback(); encodeError(err); });
     });
 
     ui.encWav.addEventListener('click', function () {
