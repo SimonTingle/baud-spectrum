@@ -7,13 +7,18 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
 const BS = require('../web/core.js');
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const webDir = path.resolve(here, '..', 'web');
+const srcWebDir = path.resolve(here, '..', 'web');
+// Serve the output of deploy/build.mjs (SRI + cache-busting), built into a temp dir.
+const webDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-build-'));
+execFileSync(process.execPath, [path.join(here, '..', 'deploy', 'build.mjs'), webDir], { stdio: 'inherit' });
+const STRICT_CSP = "default-src 'none'; script-src 'self' blob:; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; manifest-src 'self'";
 const outDir = path.join(here, 'out');
 const SR = 44100;
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',
@@ -36,9 +41,12 @@ function check(cond, msg) {
 function serve() {
   // Apply the same security headers as the production nginx config.
   const prodHeaders = {};
-  for (const m of fs.readFileSync(path.join(webDir, '..', 'deploy', 'nginx.conf'), 'utf8').matchAll(/add_header\s+(\S+)\s+"([^"]*)"/g)) {
+  for (const m of fs.readFileSync(path.join(srcWebDir, '..', 'deploy', 'nginx.conf'), 'utf8').matchAll(/add_header\s+(\S+)\s+"([^"]*)"/g)) {
     if (m[1] !== 'Cache-Control') prodHeaders[m[1]] = m[2];
   }
+  // Fallback until nginx.conf carries the strict CSP.
+  const csp = prodHeaders['Content-Security-Policy'];
+  if (!csp || /unsafe-inline|unsafe-eval/.test(csp)) prodHeaders['Content-Security-Policy'] = STRICT_CSP;
   const server = http.createServer((req, res) => {
     const urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname);
     if (urlPath === '/favicon.ico') { res.writeHead(204).end(); return; }
@@ -66,6 +74,8 @@ function generateWavs(dir) {
 // Shared per-page wiring: errors, blocked popups, and no outside network.
 async function instrument(context, origin, errors) {
   await context.addInitScript(() => {
+    window.__csp = [];
+    document.addEventListener('securitypolicyviolation', (e) => window.__csp.push(e.violatedDirective + ' ' + e.blockedURI));
     window.__opened = [];
     window.open = (u) => { window.__opened.push(String(u)); return null; };
   });
@@ -79,6 +89,10 @@ async function instrument(context, origin, errors) {
 function attachErrorCollectors(page, errors) {
   page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
   page.on('console', (m) => { if (m.type() === 'error') errors.push('console: ' + m.text()); });
+}
+
+async function cspViolations(page) {
+  return page.evaluate(() => window.__csp || []);
 }
 
 async function skipBoot(page) {
@@ -123,6 +137,8 @@ async function decodeCase(browser, origin, c, wavFile, shot) {
     console.log('  shot ' + path.join(outDir, 'listening.png'));
   }
 
+  const v = await cspViolations(page);
+  check(v.length === 0, `${c.type}: no CSP violations${v.length ? ' -> ' + v.join(' | ') : ''}`);
   check(errors.length === 0, `${c.type}: no page errors${errors.length ? ' -> ' + errors.join(' | ') : ''}`);
   await context.close();
 }
@@ -152,6 +168,8 @@ async function encodeSmoke(browser, origin) {
   check(dl.suggestedFilename() === 'baud-spectrum-text.wav' && head === 'RIFF' && fs.statSync(dlPath).size > 44,
     'encode: DOWNLOAD WAV produces a RIFF file');
 
+  const v = await cspViolations(page);
+  check(v.length === 0, `encode: no CSP violations${v.length ? ' -> ' + v.join(' | ') : ''}`);
   check(errors.length === 0, `encode: no page errors${errors.length ? ' -> ' + errors.join(' | ') : ''}`);
   await context.close();
 }
@@ -161,6 +179,12 @@ async function main() {
   const origin = `http://127.0.0.1:${server.address().port}`;
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-wav-'));
   const wavs = generateWavs(tmp);
+  const html = fs.readFileSync(path.join(webDir, 'index.html'), 'utf8');
+  const tags = html.match(/<script\b[^>]*\ssrc=[^>]*>|<link\b[^>]*rel="stylesheet"[^>]*>/g) || [];
+  check(tags.length >= 4 && tags.every((t) => /integrity="sha384-[A-Za-z0-9+/=]+"/.test(t) && /crossorigin="anonymous"/.test(t)),
+    'served HTML: every script/stylesheet has SRI + crossorigin');
+  check(!/\sstyle=|<style\b/i.test(html) && !/<script(?![^>]*(?:\ssrc=|application\/ld\+json))[^>]*>/i.test(html),
+    'served HTML: no inline style/script');
   console.log('origin ' + origin + '  wavs in ' + tmp);
 
   const launchArgs = ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'];
