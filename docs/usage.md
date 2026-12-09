@@ -21,11 +21,12 @@ The GUI needs tkinter. On Debian / Ubuntu, install `python3-tk`.
 
 ### `baudspectrum encode URL`
 
-Encode a URL as audio. With no `--out`, `--export` or `--play`, the burst is shown in the terminal UI animation (`tui.run_encode`) and not saved.
+Encode a payload as audio. With no `--out`, `--export` or `--play`, the burst is shown in the terminal UI animation (`tui.run_encode`) and not saved.
 
 | Option | Values | Default | Meaning |
 |--------|--------|---------|---------|
-| `URL` | http/https URL | required | Passed through `security.validate` first |
+| `TEXT` | string | required | The payload. URLs are passed through `security.validate` first; other types are checked by their own rules (see `security.md` section 9) |
+| `--type` | `url`, `text`, `wifi`, `vcard` | `url` | Payload type. `text` is UTF-8; `wifi` is `WIFI:T:<auth>;S:<ssid>;P:<pass>;;`; `vcard` is vCard 3.0 with `BEGIN`/`VERSION`/`END` lines and only `FN`, `TEL`, `EMAIL`, `ORG`, `URL`, `NOTE` properties |
 | `--mode` | `spectrum`, `afsk`, `ultrasonic` | config `mode` (`auto` is treated as `spectrum`) | Modem family |
 | `--speed` | `rom`, `turbo`, `hyper` | config `speed` | Spectrum speed (ignored for AFSK and ultrasonic) |
 | `--out` | path to `.wav` | none | Write a WAV file |
@@ -44,11 +45,17 @@ baudspectrum encode "https://example.com/" --out hello.wav
 baudspectrum encode "https://example.com/" --speed hyper --play
 baudspectrum encode "https://example.com/" --export tzx --export-path hello.tzx
 baudspectrum encode "https://example.com/" --sim-noise 12 --sim-wow 1 --out test.wav
+
+baudspectrum encode --type text "Meet at the bridge, 9pm" --out text.wav
+baudspectrum encode --type wifi "WIFI:T:WPA;S:Home;P:secret;;" --out wifi.wav
+baudspectrum encode --type vcard $'BEGIN:VCARD\nVERSION:3.0\nFN:Ada Lovelace\nTEL:+441234567890\nEND:VCARD' --out card.wav
 ```
+
+Only URLs are ever opened by the listener. `text`, `wifi` and `vcard` are shown and logged on the receiving side and nothing else happens (see `security.md` section 9).
 
 ### `baudspectrum listen`
 
-Listen on an audio input and open decoded URLs.
+Listen on an audio input and open decoded URLs. Non-URL payloads (text, wifi, vcard) are logged as `decoded <TYPE> payload (not opened)` and shown in the UI, but never opened or acted on.
 
 | Option | Meaning |
 |--------|---------|
@@ -155,12 +162,9 @@ gui.run(cfg)  # tkinter window: encode, play, save, listen, confirm
 
 ## Web decoder
 
-`web/index.html` is a self-contained page. Open it in a browser. It offers two inputs:
+The browser app in `web/` decodes and encodes entirely in the page, with nothing uploaded. See `web.md` for usage, deployment and tests.
 
-- **Decode WAV file**: decode a recording of a burst.
-- **Microphone**: listen live through `getUserMedia`.
-
-Decoding runs in the page, and nothing is uploaded. The page handles Spectrum (all speeds) and AFSK. It does not handle ultrasonic. Its band-pass low corner is 300 Hz, so it is not bit-identical to the Python decoder (100 Hz).
+Decoding in the web app is not bit-identical to the Python decoder: its band-pass low corner is 300 Hz (Python: 100 Hz).
 
 ## Tests
 

@@ -104,3 +104,15 @@ The first `listen --daemon` also writes a login entry (see `usage.md`). `install
 
 - **No encryption, signing or anti-replay, by design.** Dedupe and rate limits reduce the effect of replayed audio but do not prevent it.
 - **Confirmation before automation.** The first URL per domain is always a human decision. Silent opens happen only after that decision.
+
+## 9. Typed payloads
+
+Protocol v2 frames carry a TYPE byte: `0` URL, `1` TEXT, `2` WIFI, `3` VCARD. Any other value is rejected. Only TYPE `0` can reach the browser opener. The other types are decoded, validated, shown and logged. Nothing else is done with them.
+
+- **Size.** Non-URL payloads are at most 1024 bytes of UTF-8. Encoders refuse larger input. Decoders reject larger payloads before parsing them.
+- **Sanitisation.** On encode, Unicode control and format characters (category `C`) are stripped, except `\n` and `\t`. On decode, the same characters make the frame invalid. They are never silently stripped, so the listener shows exactly what was validated.
+- **TEXT is plain text only.** Content is UTF-8 with no markup, and it is not interpreted. The web app inserts it with `textContent`. It is never turned into a link, copied to the clipboard, or passed to the OS. A URL typed inside a TEXT payload is displayed as text and is not opened.
+- **WIFI is displayed, never acted on.** The format must be exactly `WIFI:T:<auth>;S:<ssid>;P:<pass>;;`, with fields in that order. `T` is `WPA`, `WEP` or `nopass`. The SSID is 1 to 32 bytes. A password is required unless `T:nopass`. Escapes are limited to `\ ; , : "`. The listener shows the SSID, auth type and password. It does not join a network.
+- **VCARD is displayed, never acted on.** The card must begin with `BEGIN:VCARD` and `VERSION:3.0`, and end with `END:VCARD`. It must contain an `FN` line. Allowed properties are only `FN`, `TEL`, `EMAIL`, `ORG`, `URL` and `NOTE`. Property parameters are limited to simple tokens. Any other property is rejected. The `URL` property is displayed as text and is not opened. The web app's `.vcf` download is an explicit user action that saves a file. It does not open the card.
+- **Dedupe still applies.** The burst-pair window (section 4) applies to typed payloads too. Repeats are ignored.
+- **No opener path.** Non-URL payloads never reach `Opener`, `confirm` or `webbrowser.open`. In the listener they are logged as `decoded <TYPE> payload (not opened)`.
