@@ -34,6 +34,11 @@ function check(cond, msg) {
 
 // Tiny static server for web/, bound to a free port on loopback.
 function serve() {
+  // Apply the same security headers as the production nginx config.
+  const prodHeaders = {};
+  for (const m of fs.readFileSync(path.join(webDir, '..', 'deploy', 'nginx.conf'), 'utf8').matchAll(/add_header\s+(\S+)\s+"([^"]*)"/g)) {
+    if (m[1] !== 'Cache-Control') prodHeaders[m[1]] = m[2];
+  }
   const server = http.createServer((req, res) => {
     const urlPath = decodeURIComponent(new URL(req.url, 'http://x').pathname);
     if (urlPath === '/favicon.ico') { res.writeHead(204).end(); return; }
@@ -41,7 +46,7 @@ function serve() {
     if (!file.startsWith(webDir + path.sep) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
       res.writeHead(404).end('not found'); return;
     }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
+    res.writeHead(200, { ...prodHeaders, 'Content-Type': MIME[path.extname(file)] || 'application/octet-stream' });
     fs.createReadStream(file).pipe(res);
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
