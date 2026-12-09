@@ -12,14 +12,13 @@ import numpy as np
 from numpy.typing import NDArray
 
 from baudspectrum.codec import framing, prefix
-from baudspectrum.codec.types import Frame, Mode
+from baudspectrum.codec.types import Frame, Mode, PayloadType
 from baudspectrum.modem import afsk, detect, spectrum, ultrasonic
 from baudspectrum.rx import security
 
 SAMPLE_RATE = 44100
 GAP_S = 0.2
 _BLOCK = 2048
-_MAX_PAYLOAD = 255
 
 _SPEED: dict[Mode, Literal["rom", "turbo", "hyper"]] = {
     Mode.SPECTRUM_ROM: "rom",
@@ -72,11 +71,11 @@ def _make_demod(mode: Mode, sr: int) -> _Demod:
     return ultrasonic.Demod(sr)
 
 
-def transmit(url_payload: bytes, mode: Mode) -> NDArray[np.float32]:
-    """Frame ``url_payload`` for ``mode`` and return the burst, sent twice, as float32."""
-    if len(url_payload) > _MAX_PAYLOAD:
-        raise ValueError(f"payload too long: {len(url_payload)} > {_MAX_PAYLOAD} bytes")
-    frame = framing.build(url_payload, mode)
+def transmit(
+    payload: bytes, mode: Mode, ptype: PayloadType = PayloadType.URL
+) -> NDArray[np.float32]:
+    """Frame ``payload`` of type ``ptype`` for ``mode``; return the two-burst transmission."""
+    frame = framing.build(payload, mode, ptype)
     burst = _modulate(frame, mode, SAMPLE_RATE)
     gap = np.zeros(round(GAP_S * SAMPLE_RATE), dtype=np.float32)
     return np.concatenate([burst, gap, burst]).astype(np.float32)
@@ -121,11 +120,12 @@ def _demodulate(mode: Mode, x: NDArray[np.float32], sr: int) -> list[bytes]:
 def url_payload(url: str) -> bytes:
     """Validate ``url`` and prefix-encode it into frame payload bytes."""
     payload = prefix.encode(security.validate(url))
-    if len(payload) > _MAX_PAYLOAD:
+    limit = framing.max_payload(PayloadType.URL)
+    if len(payload) > limit:
         raise security.InvalidURL(f"URL too long after encoding ({len(payload)} bytes)")
     return payload
 
 
 def encode_url(url: str, mode: Mode) -> NDArray[np.float32]:
-    """Validate, prefix-encode and modulate ``url`` for ``mode``."""
+    """Validate, prefix-encode and modulate ``url`` for ``mode`` (URL payload type)."""
     return transmit(url_payload(url), mode)
