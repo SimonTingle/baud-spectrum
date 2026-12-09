@@ -40,19 +40,24 @@ Two other modems are included: a Bell 202 style AFSK, and an ultrasonic FSK (18 
 
 ## Features
 
-| Mode | Signal | Raw rate (random data) |
-|------|--------|------------------------|
-| `SPECTRUM_ROM` | Spectrum pulse, original speed | about 1.36 kbit/s |
-| `SPECTRUM_TURBO` | Spectrum pulse, 2x (default) | about 2.73 kbit/s |
-| `SPECTRUM_HYPER` | Spectrum pulse, 3x | about 4.09 kbit/s |
-| `AFSK` | Bell 202, 1200 baud, mark 1200 Hz, space 2200 Hz | 1200 baud |
-| `ULTRASONIC` | FSK, 600 baud, mark 18000 Hz, space 19500 Hz | 600 baud |
+| Mode | Use | Signal | Rate |
+|------|-----|--------|------|
+| `ACOUSTIC_FAST` | Speaker → mic, close range | 64-tone MFSK, chirp sync, guard intervals | about 71 bytes/s |
+| `ACOUSTIC_BALANCED` | Speaker → mic (web default) | same, longer symbols | about 35 bytes/s |
+| `ACOUSTIC_ROBUST` | Speaker → mic, echoey rooms | same, longest symbols | about 17 bytes/s |
+| `SPECTRUM_ROM` | Cable / WAV only | Spectrum pulse, original speed | about 1.36 kbit/s |
+| `SPECTRUM_TURBO` | Cable / WAV only | Spectrum pulse, 2x (CLI default) | about 2.73 kbit/s |
+| `SPECTRUM_HYPER` | Cable / WAV only | Spectrum pulse, 3x | about 4.09 kbit/s |
+| `AFSK` | Cable / WAV only | Bell 202, 1200 baud, mark 1200 Hz, space 2200 Hz | 1200 baud |
+| `ULTRASONIC` | Cable / WAV only | FSK, 600 baud, mark 18000 Hz, space 19500 Hz | 600 baud |
+
+**Speaker to microphone:** use an `ACOUSTIC` mode. Room echo smears the Spectrum pulses and single-tone FSK, so those modes do not decode from a speaker (confirmed with a real MacBook → iPhone test and `tools/room_sim.py`). They stay for audio cables, WAV files and TZX/TAP/CDT tape emulators. Acoustic balanced and robust have decoded a 260-character message from a MacBook speaker to an iPhone.
 
 - **Typed payloads (protocol v2)**: URL, TEXT, WIFI (`WIFI:T:...;S:...;P:...;;`) and VCARD (vCard 3.0). Only URLs are ever opened. The others are shown and logged. See [docs/protocol.md](docs/protocol.md).
 - **Integrity**: Reed-Solomon RS(255,223) with 32 parity bytes per block, CRC-16/CCITT-FALSE, and a magic/version/mode/type header. Protocol v1 frames still decode.
 - **Size limits**: URLs up to 256 characters after validation. Other types up to 1024 bytes of UTF-8.
 - **Compact URLs**: common fragments (`https://www.`, `.com/`, `index.html`, and others) are sent as single bytes.
-- **Double burst**: each transmission is sent twice. The receiver uses the first copy that passes CRC.
+- **Double burst**: each cable/WAV-mode transmission is sent twice (acoustic modes send once, with erasure-aware RS). The receiver uses the first copy that passes CRC.
 - **Auto-detect**: the listener recognises the mode from the pilot tone.
 - **Strict validation**: only `http` and `https` URLs with plain hostnames are accepted. See [docs/security.md](docs/security.md).
 - **Trust on first use**: the first URL on each domain asks for confirmation, then opens silently.
