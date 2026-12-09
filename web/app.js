@@ -16,6 +16,9 @@
   };
   var VCARD_KEYS = ['FN', 'TEL', 'EMAIL', 'ORG', 'URL', 'NOTE'];
   var ENC_SR = 44100;
+  var ACOUSTIC = ['acoustic_fast', 'acoustic_balanced', 'acoustic_robust'];
+  var ACOUSTIC_DEFAULT = 'acoustic_balanced';
+  var REC_SECONDS = 20;
   var LOG_MAX = 100;
   var BAND_TOP_HZ = 22000;
   var KEY = { log: 'bs_log', visual: 'bs_visual', trusted: 'bs_trusted' };
@@ -63,6 +66,9 @@
     modeLabel: $('mode-label'),
     meter: $('level-meter'),
     status: $('status'),
+    rec: $('rec-btn'),
+    recStatus: $('rec-status'),
+    diag: $('diag'),
     bars: $('bars'),
     scope: $('scope'),
     stripes: $('stripes'),
@@ -247,6 +253,11 @@
     ui.listen.classList.toggle('listening', on);
     ui.listen.setAttribute('aria-pressed', String(on));
     ui.listen.textContent = on ? 'TAP TO STOP' : 'TAP TO LISTEN';
+    ui.rec.disabled = !on;
+    if (!on) {
+      ui.diag.textContent = 'DIAG: NOT LISTENING';
+      ui.recStatus.textContent = 'BUFFERS 20 S WHILE LISTENING';
+    }
   }
 
   function frame() {
@@ -263,19 +274,76 @@
     audio.raf = requestAnimationFrame(frame);
   }
 
+  // Debug capture: a rolling buffer of raw mic samples (before any processing), kept while listening.
+  var rec = null;     // { buf: Float32Array(REC_SECONDS * sr), pos, filled, sr }
+
+  function recPush(chunk) {
+    if (!rec) return;
+    var b = rec.buf, n = b.length;
+    if (chunk.length >= n) {
+      b.set(chunk.subarray(chunk.length - n));
+      rec.pos = 0;
+      rec.filled = n;
+      return;
+    }
+    var first = Math.min(chunk.length, n - rec.pos);
+    b.set(chunk.subarray(0, first), rec.pos);
+    if (first < chunk.length) b.set(chunk.subarray(first), 0);
+    rec.pos = (rec.pos + chunk.length) % n;
+    rec.filled = Math.min(n, rec.filled + chunk.length);
+  }
+
+  // Samples in time order, oldest first.
+  function recSnapshot() {
+    var b = rec.buf, n = b.length;
+    if (rec.filled < n) return b.slice(0, rec.filled);
+    var out = new Float32Array(n);
+    out.set(b.subarray(rec.pos));
+    out.set(b.subarray(0, rec.pos), n - rec.pos);
+    return out;
+  }
+
+  function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+  function captureName(d) {
+    return 'baud-capture-' + d.getFullYear() + pad2(d.getMonth() + 1) + pad2(d.getDate()) +
+      '-' + pad2(d.getHours()) + pad2(d.getMinutes()) + pad2(d.getSeconds()) + '.wav';
+  }
+
+  function saveCapture() {
+    if (!rec || rec.filled === 0) { ui.recStatus.textContent = 'NOTHING BUFFERED YET'; return; }
+    var samples = recSnapshot();
+    var name = captureName(new Date());
+    downloadBlob(new Blob([BS.toWav(samples, rec.sr)], { type: 'audio/wav' }), name);
+    ui.recStatus.textContent = 'SAVED ' + name + ' (' + (samples.length / rec.sr).toFixed(1) + ' S)';
+  }
+
+  function onOff(v) { return v === undefined ? 'N/A' : (v ? 'ON' : 'OFF'); }
+
+  // iOS may ignore the constraints we asked for, so show what the track actually reports.
+  function showDiag(ctx, stream) {
+    var track = stream.getAudioTracks()[0];
+    var s = track && track.getSettings ? track.getSettings() : {};
+    ui.diag.textContent = 'DIAG: CTX ' + ctx.sampleRate + ' HZ | MIC ' +
+      (s.sampleRate === undefined ? 'N/A' : s.sampleRate + ' HZ') +
+      ' | EC ' + onOff(s.echoCancellation) + ' | NS ' + onOff(s.noiseSuppression) +
+      ' | AGC ' + onOff(s.autoGainControl);
+  }
+
   // AudioWorklet from a Blob URL; ScriptProcessor if the worklet cannot load.
-  async function makeSink(ctx, decoder) {
+  // onChunk receives each raw block of mic samples.
+  async function makeSink(ctx, onChunk) {
     if (ctx.audioWorklet) {
       try {
         var url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
         try { await ctx.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
         var node = new AudioWorkletNode(ctx, 'bs-capture');
-        node.port.onmessage = function (e) { decoder.feed(e.data); };
+        node.port.onmessage = function (e) { onChunk(e.data); };
         return node;
       } catch (e) { /* fall through to ScriptProcessor */ }
     }
     var sp = ctx.createScriptProcessor(4096, 1, 1);
-    sp.onaudioprocess = function (e) { decoder.feed(e.inputBuffer.getChannelData(0).slice()); };
+    sp.onaudioprocess = function (e) { onChunk(e.inputBuffer.getChannelData(0).slice()); };
     return sp;
   }
 
@@ -307,7 +375,8 @@
       var decoder = new BS.StreamDecoder(ctx.sampleRate,
         function (msg, res) { acceptMessage(msg, res); },
         function (active) { if (active) lastSignalAt = performance.now(); });
-      var sink = await makeSink(ctx, decoder);
+      rec = { buf: new Float32Array(Math.round(ctx.sampleRate * REC_SECONDS)), pos: 0, filled: 0, sr: ctx.sampleRate };
+      var sink = await makeSink(ctx, function (chunk) { recPush(chunk); decoder.feed(chunk); });
       source.connect(analyser);
       source.connect(sink);
       analyser.connect(mute);
@@ -317,12 +386,14 @@
         time: new Float32Array(analyser.fftSize),
         freq: new Uint8Array(analyser.frequencyBinCount)
       };
+      showDiag(ctx, stream);
       setListening(true);
       setStatus('LISTENING');
       frame();
     } catch (err) {
       if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
       if (ctx) ctx.close().catch(function () {});
+      rec = null;
       var name = err && err.name ? err.name : 'ERROR';
       setStatus(name === 'NotAllowedError' ? 'MICROPHONE BLOCKED' : 'NO MICROPHONE: ' + name);
     } finally {
@@ -334,6 +405,7 @@
     if (!audio) return;
     var a = audio;
     audio = null;
+    rec = null;
     cancelAnimationFrame(a.raf);
     a.stream.getTracks().forEach(function (t) { t.stop(); });
     if (a.sink.port) a.sink.port.onmessage = null;
@@ -652,6 +724,19 @@
         downloadBlob(new Blob([bytes], { type: 'audio/wav' }), 'baud-spectrum-' + ui.encType.value + '.wav');
       } catch (err) { encodeError(err); }
     });
+
+    ui.rec.addEventListener('click', saveCapture);
+
+    // Acoustic modes exist only if core.js exports them. Options core.js lacks are removed,
+    // and ACOUSTIC BALANCED becomes the default only when it is available.
+    var modes = BS.MODES || {};
+    ACOUSTIC.forEach(function (m) {
+      if (!Object.prototype.hasOwnProperty.call(modes, m)) {
+        var opt = ui.encMode.querySelector('option[value="' + m + '"]');
+        if (opt) opt.remove();
+      }
+    });
+    if (Object.prototype.hasOwnProperty.call(modes, ACOUSTIC_DEFAULT)) ui.encMode.value = ACOUSTIC_DEFAULT;
 
     setVisual(load(KEY.visual, 'bars'));
     setListening(false);

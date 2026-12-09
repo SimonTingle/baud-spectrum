@@ -174,6 +174,69 @@ async function encodeSmoke(browser, origin) {
   await context.close();
 }
 
+// Encode mode select: acoustic options appear only when core.js exports them, and the default follows.
+async function modeSelectCheck(page) {
+  const got = await page.evaluate(() => ({
+    values: Array.from(document.querySelectorAll('#enc-mode option')).map((o) => o.value),
+    value: document.getElementById('enc-mode').value
+  }));
+  const modes = BS.MODES || {};
+  const acoustic = ['acoustic_fast', 'acoustic_balanced', 'acoustic_robust'];
+  const expectValues = ['rom', 'turbo', 'hyper', 'afsk', 'ultrasonic'].concat(acoustic.filter((m) => m in modes));
+  const expectDefault = 'acoustic_balanced' in modes ? 'acoustic_balanced' : 'rom';
+  check(JSON.stringify(got.values) === JSON.stringify(expectValues),
+    `mode select: options ${got.values.join(',')} match core.js MODES`);
+  check(got.value === expectDefault, `mode select: default is ${expectDefault} (got ${got.value})`);
+}
+
+// RECORD MIC: buffer while listening, save the last 20 s as a 16-bit mono WAV, and show diagnostics.
+async function recordCase(browser, origin, wavFile) {
+  console.log('record mic');
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1 });
+  await context.grantPermissions(['microphone'], { origin });
+  const errors = [];
+  await instrument(context, origin, errors);
+  const page = await context.newPage();
+  attachErrorCollectors(page, errors);
+  await page.goto(origin + '/', { waitUntil: 'load' });
+  await skipBoot(page);
+  await modeSelectCheck(page);
+  check(await page.isDisabled('#rec-btn'), 'record: RECORD MIC disabled before listening');
+
+  await page.click('#listen-btn');
+  await page.waitForFunction(() => document.getElementById('status').textContent === 'LISTENING',
+    null, { timeout: 10000 });
+  await page.waitForFunction(() => /^DIAG: CTX \d+ HZ/.test(document.getElementById('diag').textContent),
+    null, { timeout: 5000 });
+  const diag = await page.textContent('#diag');
+  const m = /^DIAG: CTX (\d+) HZ \| MIC (\S+(?: HZ)?) \| EC (\S+) \| NS (\S+) \| AGC (\S+)$/.exec(diag);
+  check(!!m, `record: diag line populated ("${diag}")`);
+  const ctxRate = m ? Number(m[1]) : 0;
+
+  await page.waitForTimeout(3000);
+  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 10000 }), page.click('#rec-btn')]);
+  const name = dl.suggestedFilename();
+  const dlPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bs-rec-')), name);
+  await dl.saveAs(dlPath);
+  const buf = fs.readFileSync(dlPath);
+  const riff = buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WAVE';
+  const rate = buf.readUInt32LE(24), bits = buf.readUInt16LE(34), chans = buf.readUInt16LE(22);
+  const dataBytes = buf.readUInt32LE(40);
+  const seconds = dataBytes / (rate * 2);
+  check(/^baud-capture-\d{8}-\d{6}\.wav$/.test(name), `record: download named ${name}`);
+  check(riff && chans === 1 && bits === 16, 'record: RIFF/WAVE, 16-bit mono');
+  check(rate === ctxRate && rate > 0, `record: WAV rate ${rate} matches AudioContext rate ${ctxRate}`);
+  check(seconds >= 1.5 && seconds <= 20.05 && buf.length === 44 + dataBytes,
+    `record: plausible length ${seconds.toFixed(2)} s (rolling 20 s cap)`);
+  const status = await page.textContent('#rec-status');
+  check(status.startsWith('SAVED baud-capture-'), 'record: status reports the saved file');
+
+  const v = await cspViolations(page);
+  check(v.length === 0, `record: no CSP violations${v.length ? ' -> ' + v.join(' | ') : ''}`);
+  check(errors.length === 0, `record: no page errors${errors.length ? ' -> ' + errors.join(' | ') : ''}`);
+  await context.close();
+}
+
 async function main() {
   const server = await serve();
   const origin = `http://127.0.0.1:${server.address().port}`;
@@ -198,6 +261,12 @@ async function main() {
       try { await decodeCase(browser, origin, c, wavs[c.type], i === 1); }
       finally { await browser.close(); }
     }
+    const recBrowser = await chromium.launch({
+      headless: true,
+      args: [...launchArgs, `--use-file-for-fake-audio-capture=${wavs.text}`]
+    });
+    try { await recordCase(recBrowser, origin, wavs.text); }
+    finally { await recBrowser.close(); }
     const browser = await chromium.launch({ headless: true, args: launchArgs });
     try { await encodeSmoke(browser, origin); }
     finally { await browser.close(); }
