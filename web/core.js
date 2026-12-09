@@ -57,19 +57,10 @@ function rsProtect(bytes) {
   return concatBytes(parts);
 }
 
-function rsDecodeChunk(r) {
-  const n = r.length;
-  if (n <= NSYM || n > 255) return null;
-  const S = new Array(NSYM).fill(0);
-  let bad = false;
-  for (let j = 0; j < NSYM; j++) {
-    let s = 0;
-    for (let i = 0; i < n; i++) s = gmul(s, EXP[j]) ^ r[i];
-    S[j] = s; if (s) bad = true;
-  }
-  if (!bad) return r.slice(0, n - NSYM);
+// Berlekamp-Massey over a syndrome-like sequence; returns {C (low degree first), L}.
+function rsBM(S) {
   let C = [1], B = [1], L = 0, m = 1, b = 1;
-  for (let k = 0; k < NSYM; k++) {
+  for (let k = 0; k < S.length; k++) {
     let d = S[k];
     for (let i = 1; i <= L; i++) d ^= gmul(C[i] || 0, S[k - i]);
     if (d === 0) { m++; continue; }
@@ -79,35 +70,61 @@ function rsDecodeChunk(r) {
     for (let i = 0; i < B.length; i++) C[i + m] ^= gmul(coef, B[i]);
     if (2 * L <= k) { L = k + 1 - L; B = T; b = d; m = 1; } else m++;
   }
-  while (C.length && C[C.length - 1] === 0) C.pop();
-  if (C.length - 1 !== L || L > NSYM / 2) return null;
-  const omega = [];
-  for (let k = 0; k < NSYM; k++) {
-    let v = 0;
-    for (let i = 0; i <= k && i < C.length; i++) v ^= gmul(S[k - i], C[i]);
-    omega.push(v);
+  while (C.length > 1 && C[C.length - 1] === 0) C.pop();
+  return { C, L };
+}
+function polyMulTrunc(a, b, lim) { // low degree first, truncated to lim terms
+  const o = new Array(Math.min(lim, a.length + b.length - 1)).fill(0);
+  for (let i = 0; i < a.length; i++) {
+    if (!a[i]) continue;
+    for (let j = 0; j < b.length && i + j < o.length; j++) o[i + j] ^= gmul(a[i], b[j]);
   }
+  return o;
+}
+function rsSyndromes(r) {
+  const S = new Array(NSYM).fill(0);
+  for (let j = 0; j < NSYM; j++) {
+    let s = 0;
+    for (let i = 0; i < r.length; i++) s = gmul(s, EXP[j]) ^ r[i];
+    S[j] = s;
+  }
+  return S;
+}
+// Errors-and-erasures decode of one chunk (<= 255 bytes). `erase` = byte indices known bad.
+// Same capability as reedsolo's decode(erase_pos=...): 2*errors + erasures <= 32.
+function rsDecodeChunk(r, erase) {
+  erase = erase || [];
+  const n = r.length, f = erase.length;
+  if (n <= NSYM || n > 255 || f > NSYM) return null;
+  const S = rsSyndromes(r);
+  if (!S.some(Boolean)) return r.slice(0, n - NSYM);
+  let G = [1]; // erasure locator, prod(1 + X_e x)
+  for (const i of erase) {
+    const X = EXP[(n - 1 - i) % 255], ng = new Array(G.length + 1).fill(0);
+    for (let j = 0; j < G.length; j++) { ng[j] ^= G[j]; ng[j + 1] ^= gmul(G[j], X); }
+    G = ng;
+  }
+  const T = f ? polyMulTrunc(S, G, NSYM) : S;
+  const { C, L } = rsBM(T.slice(f));
+  if (2 * L > NSYM - f || C.length - 1 !== L) return null;
+  const psi = polyMulTrunc(C, G, 255), omega = polyMulTrunc(S, psi, NSYM);
   const out = Uint8Array.from(r);
   let found = 0;
   for (let p = 0; p < n; p++) {
-    const xi = EXP[(255 - p) % 255];
+    const xi = EXP[(255 - p) % 255], xi2 = gmul(xi, xi);
     let lv = 0, xp = 1;
-    for (let i = 0; i < C.length; i++) { lv ^= gmul(C[i], xp); xp = gmul(xp, xi); }
+    for (let i = 0; i < psi.length; i++) { lv ^= gmul(psi[i], xp); xp = gmul(xp, xi); }
     if (lv !== 0) continue;
     let ov = 0; xp = 1;
     for (let i = 0; i < omega.length; i++) { ov ^= gmul(omega[i], xp); xp = gmul(xp, xi); }
     let dv = 0; xp = 1;
-    for (let i = 1; i < C.length; i += 2) { dv ^= gmul(C[i], xp); xp = gmul(xp, gmul(xi, xi)); }
+    for (let i = 1; i < psi.length; i += 2) { dv ^= gmul(psi[i], xp); xp = gmul(xp, xi2); }
     if (dv === 0) return null;
     out[n - 1 - p] ^= gmul(EXP[p], gdiv(ov, dv));
     found++;
   }
-  if (found !== L) return null;
-  for (let j = 0; j < NSYM; j++) {
-    let s = 0;
-    for (let i = 0; i < n; i++) s = gmul(s, EXP[j]) ^ out[i];
-    if (s) return null;
-  }
+  if (found !== L + f) return null;
+  if (rsSyndromes(out).some(Boolean)) return null;
   return out.slice(0, n - NSYM);
 }
 function rsRecover(bytes) {
@@ -121,8 +138,8 @@ function rsRecover(bytes) {
 }
 
 /* ---------- Frame (v1 parse, v2 build+parse) ---------- */
-const MODES = { rom: 0, turbo: 1, hyper: 2, afsk: 3, ultrasonic: 4 };
-const MODE_NAMES = ['rom', 'turbo', 'hyper', 'afsk', 'ultrasonic'];
+const MODES = { rom: 0, turbo: 1, hyper: 2, afsk: 3, ultrasonic: 4, acoustic_fast: 5, acoustic_balanced: 6, acoustic_robust: 7 };
+const MODE_NAMES = ['rom', 'turbo', 'hyper', 'afsk', 'ultrasonic', 'acoustic_fast', 'acoustic_balanced', 'acoustic_robust'];
 const TYPES = { url: 0, text: 1, wifi: 2, vcard: 3 };
 const TYPE_NAMES = ['url', 'text', 'wifi', 'vcard'];
 const MAX_URL = 256, MAX_OTHER = 1024;
@@ -150,7 +167,7 @@ function parseFrame(data) {
   const core = rsRecover(data);
   if (!core || core.length < 6 || core[0] !== 0x42 || core[1] !== 0x53) return null;
   const vm = core[2], ver = vm >> 4, mode = vm & 15;
-  if (mode > 4) return null;
+  if (mode > 7) return null;
   let ptype, len, hdr;
   if (ver === 1) { ptype = 0; len = core[3]; hdr = 4; }
   else if (ver === 2) {
@@ -604,11 +621,445 @@ function detectMode(x, sr) {
   return null;
 }
 
+/* ---------- Acoustic modem (port of modem/acoustic.py, docs/protocol.md section 12) ---------- */
+const AC_TONES = 64, AC_GROUPS = 4, AC_GSIZE = 16, AC_PEAK = 0.8;
+const AC_CHIRP_F0 = 600, AC_CHIRP_F1 = 6000, AC_CHIRP_S = 0.15, AC_CHIRP_TAPER_S = 0.01, AC_CHIRP_AMP = 0.9;
+const AC_ARP_HZ = [523.25, 659.25, 880.0, 1046.5, 1318.5, 1760.0], AC_ARP_NOTE_S = 0.05, AC_ARP_AMP = 0.25;
+const AC_PRE_S = 0.05, AC_GAP_S = 0.03, AC_TAIL_S = 0.15, AC_NTRAIN = 2, AC_NHEADER = 3;
+const AC_TRAIN_AMP = 0.5, AC_TONE_AMP = 0.25, AC_MAX_FRAME = 2047;
+const AC_DETECT = 0.2, AC_END_THRESHOLD = 0.1, AC_MAX_DRIFT = 0.005, AC_GOLDEN = 0.6180339887;
+const AC_PARAMS = {
+  fast: { ts: 0.022, tg: 0.006, ramp: 0.002, delay: 0.002, win: 0.020, f0: 1000, df: 50, chirp: 'up', mode: 5 },
+  balanced: { ts: 0.045, tg: 0.012, ramp: 0.003, delay: 0.005, win: 0.040, f0: 1000, df: 75, chirp: 'down', mode: 6 },
+  robust: { ts: 0.090, tg: 0.025, ramp: 0.004, delay: 0.010, win: 0.080, f0: 1000, df: 75, chirp: 'updown', mode: 7 }
+};
+const AC_SPEED_BY_MODE = { 5: 'fast', 6: 'balanced', 7: 'robust' };
+const AC_SPEED_BY_CHIRP = { up: 'fast', down: 'balanced', updown: 'robust' };
+const AC_CHIRP_ORDER = ['up', 'down', 'updown'];
+const AC_GRAY = Array.from({ length: 16 }, (_, v) => v ^ (v >> 1));
+const AC_GRAY_INV = (function () { const g = new Array(16); for (let v = 0; v < 16; v++) g[AC_GRAY[v]] = v; return g; })();
+const isAcousticMode = m => m in AC_SPEED_BY_MODE;
+
+function acStride(m) {
+  let a = Math.floor(m * AC_GOLDEN) | 1;
+  const gcd = (x, y) => { while (y) { const t = x % y; x = y; y = t; } return x; };
+  while (gcd(a, m) !== 1) a += 2;
+  return a;
+}
+function acSlotIndex(m) { const a = acStride(m), o = new Int32Array(m); for (let p = 0; p < m; p++) o[p] = (p * a) % m; return o; }
+function acHeaderNibbles(nbytes) {
+  const n0 = (nbytes >> 8) & 7, n1 = (nbytes >> 4) & 15, n2 = nbytes & 15;
+  return [n0, n1, n2, (n0 + 3 * n1 + 5 * n2 + 10) & 15];
+}
+function acParseHeader(n) {
+  if (n[0] > 7 || n[3] !== ((n[0] + 3 * n[1] + 5 * n[2] + 10) & 15)) return 0;
+  const nb = (n[0] << 8) | (n[1] << 4) | n[2];
+  return nb >= 8 ? nb : 0;
+}
+const acNSymbols = nbytes => (nbytes + 1) >> 1;
+const acTimeline = p => { // [period, t_train, chirp_len] in seconds, relative to chirp start
+  const chirpLen = AC_CHIRP_S * (p.chirp === 'updown' ? 2 : 1);
+  return [p.ts + p.tg, chirpLen + AC_GAP_S, chirpLen];
+};
+
+function acTaper(n, taper) {
+  const env = new Float64Array(n).fill(1), k = Math.min(taper, n >> 1);
+  for (let i = 0; i < k; i++) { const r = 0.5 - 0.5 * Math.cos(Math.PI * (i + 0.5) / k); env[i] = r; env[n - 1 - i] = r; }
+  return env;
+}
+function acSweep(fa, fb, sr) { // complex sweep with Tukey taper
+  const n = pyRound(AC_CHIRP_S * sr), env = acTaper(n, pyRound(AC_CHIRP_TAPER_S * sr));
+  const re = new Float64Array(n), im = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sr, ph = 2 * Math.PI * (fa * t + (fb - fa) * t * t / (2 * AC_CHIRP_S));
+    re[i] = Math.cos(ph) * env[i]; im[i] = Math.sin(ph) * env[i];
+  }
+  return { re, im, n };
+}
+const acTemplateCache = new Map();
+function acTemplates(sr) {
+  let t = acTemplateCache.get(sr);
+  if (!t) { t = { up: acSweep(AC_CHIRP_F0, AC_CHIRP_F1, sr), down: acSweep(AC_CHIRP_F1, AC_CHIRP_F0, sr) }; acTemplateCache.set(sr, t); }
+  return t;
+}
+function acChirpWave(kind, sr) {
+  const t = acTemplates(sr), parts = kind === 'updown' ? [t.up, t.down] : [t[kind]];
+  const out = new Float64Array(parts.reduce((a, p) => a + p.n, 0)); let o = 0;
+  for (const p of parts) { for (let i = 0; i < p.n; i++) out[o + i] = AC_CHIRP_AMP * p.re[i]; o += p.n; }
+  return out;
+}
+function acArpeggio(sr) {
+  const n = pyRound(AC_ARP_NOTE_S * sr), env = acTaper(n, pyRound(0.002 * sr)), out = new Float64Array(n * AC_ARP_HZ.length);
+  AC_ARP_HZ.forEach((f, k) => {
+    for (let i = 0; i < n; i++) out[k * n + i] = AC_ARP_AMP * (Math.sin(2 * Math.PI * f * (i / sr)) >= 0 ? 1 : -1) * env[i];
+  });
+  return out;
+}
+
+/** Acoustic burst (Float32Array) for an RS-protected frame. */
+function acModulate(frame, speed, sr) {
+  const p = AC_PARAMS[speed];
+  if (!(frame.length >= 8 && frame.length <= AC_MAX_FRAME)) throw new Error('frame length ' + frame.length + ' outside 8..' + AC_MAX_FRAME);
+  const [period, tTrain] = acTimeline(p), s = acNSymbols(frame.length), m = 4 * s;
+  const nibbles = new Int32Array(m);
+  for (let i = 0; i < frame.length; i++) { nibbles[2 * i] = frame[i] >> 4; nibbles[2 * i + 1] = frame[i] & 15; }
+  const slot = acSlotIndex(m), hdr = acHeaderNibbles(frame.length), nSym = AC_NTRAIN + AC_NHEADER + s;
+  const tsN = pyRound(p.ts * sr), env = acTaper(tsN, pyRound(p.ramp * sr));
+  const freqs = Array.from({ length: AC_TONES }, (_, k) => p.f0 + p.df * k);
+  const table = freqs.map(f => { const a = new Float64Array(tsN); for (let i = 0; i < tsN; i++) a[i] = Math.sin(2 * Math.PI * f * (i / sr)) * env[i]; return a; });
+  const trainSym = new Float64Array(tsN);
+  for (let k = 0; k < AC_TONES; k++) {
+    const sch = Math.PI * k * k / AC_TONES;
+    for (let i = 0; i < tsN; i++) trainSym[i] += AC_TRAIN_AMP * Math.sin(2 * Math.PI * freqs[k] * (i / sr) + sch) * env[i];
+  }
+  const chirp = acChirpWave(p.chirp, sr), pre = acArpeggio(sr);
+  const startChirp = pre.length + pyRound(AC_PRE_S * sr), sym0 = startChirp + pyRound(tTrain * sr);
+  const endChirp = startChirp + pyRound((tTrain + nSym * period + AC_GAP_S) * sr);
+  const out = new Float64Array(endChirp + chirp.length + pyRound(AC_TAIL_S * sr));
+  out.set(pre); out.set(chirp, startChirp); out.set(chirp, endChirp);
+  for (let i = 0; i < nSym; i++) {
+    const st = sym0 + pyRound(i * period * sr);
+    if (i < AC_NTRAIN) { for (let j = 0; j < tsN; j++) out[st + j] += AC_TONE_AMP * trainSym[j]; continue; }
+    for (let g = 0; g < AC_GROUPS; g++) {
+      let nib;
+      if (i < AC_NTRAIN + AC_NHEADER) nib = hdr[g]; else nib = nibbles[slot[(i - AC_NTRAIN - AC_NHEADER) * 4 + g]];
+      const tone = table[AC_GRAY[nib] + AC_GSIZE * g];
+      for (let j = 0; j < tsN; j++) out[st + j] += AC_TONE_AMP * tone[j];
+    }
+  }
+  let peak = 0; for (let i = 0; i < out.length; i++) { const a = Math.abs(out[i]); if (a > peak) peak = a; }
+  const sc = AC_PEAK / peak, res = new Float32Array(out.length);
+  for (let i = 0; i < out.length; i++) res[i] = out[i] * sc;
+  return res;
+}
+
+/* ---- FFT + chirp correlator (overlap-save blocks so work can be sliced) ---- */
+class FFT {
+  constructor(n) {
+    this.n = n; this.rev = new Uint32Array(n); this.cos = new Float64Array(n >> 1); this.sin = new Float64Array(n >> 1);
+    let bits = 0; while ((1 << bits) < n) bits++;
+    for (let i = 0; i < n; i++) { let r = 0; for (let b = 0; b < bits; b++) if (i & (1 << b)) r |= 1 << (bits - 1 - b); this.rev[i] = r; }
+    for (let i = 0; i < n >> 1; i++) { this.cos[i] = Math.cos(2 * Math.PI * i / n); this.sin[i] = -Math.sin(2 * Math.PI * i / n); }
+  }
+  run(re, im) { // forward, in place
+    const n = this.n, rev = this.rev, cs = this.cos, sn = this.sin;
+    for (let i = 0; i < n; i++) { const j = rev[i]; if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+    for (let size = 2; size <= n; size <<= 1) {
+      const half = size >> 1, step = n / size;
+      for (let i = 0; i < n; i += size) {
+        for (let j = 0, k = 0; j < half; j++, k += step) {
+          const a = i + j, b = a + half, wr = cs[k], wi = sn[k];
+          const tr = re[b] * wr - im[b] * wi, ti = re[b] * wi + im[b] * wr;
+          re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+        }
+      }
+    }
+  }
+}
+const acCorrelators = new Map();
+class ChirpCorrelator {
+  static get(sr) { let c = acCorrelators.get(sr); if (!c) { c = new ChirpCorrelator(sr); acCorrelators.set(sr, c); } return c; }
+  constructor(sr) {
+    const t = acTemplates(sr); this.n1 = t.up.n;
+    let nfft = 1024; while (nfft < 2 * this.n1) nfft <<= 1;
+    this.nfft = nfft; this.hop = nfft - this.n1 + 1; this.fft = new FFT(nfft);
+    this.xr = new Float64Array(nfft); this.xi = new Float64Array(nfft);
+    this.yr = new Float64Array(nfft); this.yi = new Float64Array(nfft);
+    this.spec = [t.up, t.down].map(tp => {
+      const re = new Float64Array(nfft), im = new Float64Array(nfft);
+      re.set(tp.re); im.set(tp.im); this.fft.run(re, im);
+      for (let i = 0; i < nfft; i++) im[i] = -im[i]; // conj
+      return { re, im };
+    });
+    this.scale = 1 / (nfft * Math.sqrt(this.n1));
+  }
+  /** FFT of x[start .. start+m+n1-1) (zero beyond `avail`), ready for inverse(). */
+  forward(x, start, avail, m) {
+    const xr = this.xr, xi = this.xi, cnt = Math.max(0, Math.min(m + this.n1 - 1, avail - start));
+    for (let i = 0; i < cnt; i++) xr[i] = x[start + i];
+    xr.fill(0, cnt); xi.fill(0); this.fft.run(xr, xi);
+  }
+  /** |corr| / sqrt(n1) of template `which` (0 up, 1 down) for starts start..start+m-1 into out[off..]. */
+  inverse(which, out, off, m) {
+    const { xr, xi, yr, yi, nfft, scale } = this, T = this.spec[which];
+    for (let i = 0; i < nfft; i++) { // Y = X * conj(T), swapped re/im so a forward FFT inverts
+      const r = xr[i] * T.re[i] - xi[i] * T.im[i], q = xr[i] * T.im[i] + xi[i] * T.re[i];
+      yr[i] = q; yi[i] = r;
+    }
+    this.fft.run(yr, yi);
+    for (let j = 0; j < m; j++) out[off + j] = Math.sqrt(yr[j] * yr[j] + yi[j] * yi[j]) * scale;
+  }
+}
+
+/** Chirp match statistics from correlation arrays; {raw, score} (length m) or null. */
+function acScores(cu, cd, cs, cn, kind, n1) {
+  const total = kind === 'updown' ? 2 * n1 : n1, m = kind === 'updown' ? cn - n1 : cn;
+  if (m <= 0) return null;
+  const raw = new Float64Array(m), score = new Float64Array(m), r2 = Math.SQRT2;
+  for (let i = 0; i < m; i++) {
+    const r = kind === 'up' ? cu[i] : kind === 'down' ? cd[i] : (cu[i] + cd[i + n1]) / r2;
+    raw[i] = r; score[i] = r * r2 / Math.sqrt(cs[i + total] - cs[i] + 1e-12);
+  }
+  return { raw, score };
+}
+function acCorrAll(cor, x, len) { // correlations of up/down templates at every start of x[0..len)
+  const cn = len - cor.n1 + 1, cu = new Float32Array(Math.max(cn, 0)), cd = new Float32Array(Math.max(cn, 0));
+  for (let s = 0; s < cn; s += cor.hop) {
+    const m = Math.min(cor.hop, cn - s);
+    cor.forward(x, s, len, m); cor.inverse(0, cu, s, m); cor.inverse(1, cd, s, m);
+  }
+  return { cu, cd, cn };
+}
+
+const AC_WAIT = 0, AC_MORE = 1;
+const acNow = () => (typeof performance !== 'undefined' ? performance : Date).now();
+
+/** Streaming acoustic receiver: feed(chunk) does a bounded amount of work; frames() yields RS-protected frames. */
+class AcousticRx {
+  constructor(sr) { this.sr = sr; this.cor = ChirpCorrelator.get(sr); this.cap = 0; this.out = []; this._init(); }
+  _init() {
+    this.buf = new Float32Array(1 << 16); this.cs = new Float64Array((1 << 16) + 1);
+    this.cu = new Float32Array(1 << 16); this.cd = new Float32Array(1 << 16);
+    this.n = 0; this.base = 0; this.cn = 0; this.lastSearch = 0; this.force = false; this.final = false;
+    this.confirmed = false; this.kind = 'up'; this.s0 = 0; this.nbytes = 0;
+    this.gen = this._run();
+  }
+  get active() { return this.confirmed; }
+  _grow(need) {
+    if (need <= this.buf.length) return;
+    let cap = this.buf.length; while (cap < need) cap *= 2;
+    const cp = (A, T, len) => { const a = new T(len); a.set(A.subarray(0, Math.min(A.length, len))); return a; };
+    this.buf = cp(this.buf, Float32Array, cap); this.cs = cp(this.cs, Float64Array, cap + 1);
+    this.cu = cp(this.cu, Float32Array, cap); this.cd = cp(this.cd, Float32Array, cap);
+  }
+  _drop(cut) { // discard the first `cut` buffered samples
+    cut = Math.min(cut, this.n); if (cut <= 0) return;
+    const { buf, cs, n } = this, c0 = cs[cut];
+    buf.copyWithin(0, cut, n);
+    for (let i = 0; i <= n - cut; i++) cs[i] = cs[i + cut] - c0;
+    const valid = Math.min(this.cn, n);
+    this.cu.copyWithin(0, cut, Math.max(cut, valid)); this.cd.copyWithin(0, cut, Math.max(cut, valid));
+    this.cn = Math.max(0, this.cn - cut); this.lastSearch = Math.max(0, this.lastSearch - cut);
+    this.base += cut; this.n -= cut;
+  }
+  /** Append samples and run up to `budgetMs` of receiver work (default: unlimited). Returns new frames. */
+  feed(chunk, budgetMs) {
+    this._grow(this.n + chunk.length);
+    const buf = this.buf, cs = this.cs; let n = this.n, e = cs[n];
+    for (let i = 0; i < chunk.length; i++) { const v = chunk[i]; buf[n++] = v; e += v * v; cs[n] = e; }
+    this.n = n;
+    return this.pump(budgetMs);
+  }
+  pump(budgetMs) {
+    const t0 = budgetMs === undefined ? 0 : acNow();
+    for (;;) {
+      const r = this.gen.next().value;
+      if (r === AC_WAIT) break;
+      if (budgetMs !== undefined && acNow() - t0 >= budgetMs) break;
+    }
+    const o = this.out; this.out = []; return o;
+  }
+  /** Finish whatever is buffered (end of input) and reset. */
+  flush() {
+    this.final = true; const o = this.pump(); this._init(); return o;
+  }
+  _locate() {
+    const n1 = this.cor.n1, cn = this.cn;
+    let bestRaw = 0, best = null;
+    for (const kind of AC_CHIRP_ORDER) {
+      const got = acScores(this.cu, this.cd, this.cs, cn, kind, n1);
+      if (!got) continue;
+      let bi = 0, bv = -1;
+      for (let i = 0; i < got.raw.length; i++) {
+        const v = got.score[i] >= AC_DETECT ? got.raw[i] : 0;
+        if (v > bv) { bv = v; bi = i; }
+      }
+      if (bv > bestRaw) { bestRaw = bv; best = { s: bi, kind }; }
+    }
+    return best;
+  }
+  _tables(p, ratio) { // |correlation| basis for the 64 tones over one receive window: cos/sin rows
+    const sr = this.sr, wn = Math.max(8, pyRound(p.win * sr * ratio));
+    return { wn, c: new Float64Array(AC_TONES * wn), s: new Float64Array(AC_TONES * wn), done: 0, p, ratio };
+  }
+  _fillTables(t, upto) {
+    const sr = this.sr, { wn, p, ratio } = t;
+    for (; t.done < upto; t.done++) {
+      const k = t.done, f = (p.f0 + p.df * k) / ratio, o = k * wn;
+      for (let i = 0; i < wn; i++) { const th = 2 * Math.PI * i * f / sr; t.c[o + i] = Math.cos(th); t.s[o + i] = Math.sin(th); }
+    }
+  }
+  _symbolMags(t, p, ratio, row, out, outRow) {
+    const sr = this.sr, [period, tTrain] = acTimeline(p), { wn } = t, buf = this.buf, n = this.n;
+    const a = pyRound(this.s0 + ratio * sr * (tTrain + row * period + p.delay)) - this.base;
+    const lo = Math.max(0, -a), hi = Math.min(wn, n - a);
+    for (let k = 0; k < AC_TONES; k++) {
+      const o = k * wn; let re = 0, im = 0;
+      for (let i = lo; i < hi; i++) { const v = buf[a + i]; re += v * t.c[o + i]; im += v * t.s[o + i]; }
+      out[outRow * AC_TONES + k] = Math.sqrt(re * re + im * im);
+    }
+  }
+  _readHeader(p) {
+    const t = this._tables(p, 1); this._fillTables(t, AC_TONES);
+    const mags = new Float64Array((AC_NTRAIN + AC_NHEADER) * AC_TONES);
+    for (let r = 0; r < AC_NTRAIN + AC_NHEADER; r++) this._symbolMags(t, p, 1, r, mags, r);
+    const eq = acEqualise(mags), tone = new Float64Array(AC_TONES);
+    for (let r = AC_NTRAIN; r < AC_NTRAIN + AC_NHEADER; r++) for (let k = 0; k < AC_TONES; k++) tone[k] += eq[r * AC_TONES + k];
+    const nib = [];
+    for (let g = 0; g < AC_GROUPS; g++) {
+      let bi = 0; for (let k = 1; k < AC_GSIZE; k++) if (tone[g * AC_GSIZE + k] > tone[g * AC_GSIZE + bi]) bi = k;
+      nib.push(AC_GRAY_INV[bi]);
+    }
+    return acParseHeader(nib);
+  }
+  _clockRatio(p, endNom) { // rx samples per tx sample from the end chirp (1 if not found)
+    const sr = this.sr, n1 = this.cor.n1, n = n1 * (p.chirp === 'updown' ? 2 : 1);
+    const slack = Math.floor(AC_MAX_DRIFT * endNom) + pyRound(0.02 * sr);
+    const lo = Math.floor(this.s0 + endNom - slack) - this.base, hi = Math.min(Math.floor(this.s0 + endNom + slack) + n - this.base, this.n);
+    const loC = Math.max(lo, 0), len = hi - loC;
+    if (len < n + 8) return 1;
+    const seg = this.buf.subarray(loC, hi), cs = new Float64Array(len + 1);
+    for (let i = 0; i < len; i++) cs[i + 1] = cs[i] + seg[i] * seg[i];
+    const { cu, cd, cn } = acCorrAll(this.cor, seg, len), got = acScores(cu, cd, cs, cn, p.chirp, n1);
+    if (!got) return 1;
+    let bi = 0; for (let i = 1; i < got.score.length; i++) if (got.score[i] > got.score[bi]) bi = i;
+    if (got.score[bi] < AC_END_THRESHOLD) return 1;
+    const r = (loC + bi + this.base - this.s0) / endNom;
+    return Math.abs(r - 1) <= AC_MAX_DRIFT ? r : 1;
+  }
+  *_run() {
+    const sr = this.sr, cor = this.cor, n1 = cor.n1;
+    const need = pyRound(2 * AC_CHIRP_S * sr) + pyRound(0.03 * sr), keep = need + pyRound(0.05 * sr);
+    const minNew = pyRound(0.1 * sr);
+    for (;;) {
+      // ---- idle: correlate incoming audio, search for a sync chirp ----
+      for (;;) {
+        const avail = this.n - n1 + 1 - this.cn;
+        if (avail >= cor.hop || (this.final && avail > 0)) {
+          const m = Math.min(cor.hop, avail), s = this.cn;
+          cor.forward(this.buf, s, this.n, m); yield AC_MORE;
+          cor.inverse(0, this.cu, s, m); yield AC_MORE;
+          cor.inverse(1, this.cd, s, m);
+          this.cn += m; yield AC_MORE;
+          continue;
+        }
+        if (this.force || this.cn - this.lastSearch >= minNew || (this.final && this.cn > this.lastSearch)) {
+          this.force = false;
+          const xsize = this.cn > 0 ? this.cn + n1 - 1 : 0;
+          let hit = false;
+          if (xsize > need) {
+            const f = this._locate();
+            if (f && f.s + need <= xsize) {
+              this.kind = f.kind; this.s0 = this.base + f.s; this.nbytes = 0; hit = true;
+              this._drop(f.s - pyRound(0.05 * sr));
+            }
+          }
+          if (!hit && xsize > keep) this._drop(xsize - keep);
+          this.lastSearch = this.cn;
+          if (hit) break;
+          continue;
+        }
+        yield AC_WAIT;
+      }
+      // ---- active: header, wait for end chirp, demodulate ----
+      const p = AC_PARAMS[AC_SPEED_BY_CHIRP[this.kind]], [per, tTr] = acTimeline(p);
+      const periodS = per * sr, tTrainS = tTr * sr;
+      while (this.base + this.n < this.s0 + tTrainS + (AC_NTRAIN + AC_NHEADER) * periodS && !this.final) yield AC_WAIT;
+      const nbytes = this._readHeader(p);
+      if (!nbytes) { // false trigger: skip this chirp and keep searching
+        this._drop(this.s0 + pyRound(0.5 * AC_CHIRP_S * sr) - this.base);
+        this.force = true; yield AC_MORE; continue;
+      }
+      this.nbytes = nbytes; this.confirmed = true;
+      const nSym = AC_NTRAIN + AC_NHEADER + acNSymbols(nbytes);
+      const endNom = tTrainS + nSym * periodS + AC_GAP_S * sr;
+      const chirpN = n1 * (p.chirp === 'updown' ? 2 : 1);
+      const waitUntil = this.s0 + Math.floor(endNom * (1 + AC_MAX_DRIFT) + chirpN + 0.05 * sr);
+      while (this.base + this.n < waitUntil && !this.final) yield AC_WAIT;
+      const ratio = this._clockRatio(p, endNom); yield AC_MORE;
+      const t = this._tables(p, ratio), mags = new Float64Array(nSym * AC_TONES);
+      for (let k = 0; k < AC_TONES; k += 8) { this._fillTables(t, Math.min(AC_TONES, k + 8)); yield AC_MORE; }
+      for (let r = 0; r < nSym; r++) { this._symbolMags(t, p, ratio, r, mags, r); if ((r & 7) === 7) yield AC_MORE; }
+      const done = Math.floor(this.s0 + ratio * endNom + chirpN);
+      this.confirmed = false; this.nbytes = 0; this.cn = 0; this.lastSearch = 0;
+      this._drop(done - this.base);
+      const { hard, bconf } = acNibbles(mags, nbytes);
+      yield AC_MORE;
+      const msgs = [];
+      let ok = true;
+      for (let c0 = 0; c0 < hard.length && ok; c0 += 255) {
+        const m = rsDecodeErased(hard.subarray(c0, c0 + 255), bconf.subarray(c0, c0 + 255));
+        if (!m) ok = false; else msgs.push(m);
+        yield AC_MORE;
+      }
+      this.out.push(ok ? rsProtect(concatBytes(msgs)) : hard);
+    }
+  }
+}
+
+function acEqualise(mags) { // divide rows by the per-tone gain from the two training symbols
+  const rows = mags.length / AC_TONES, gain = new Float64Array(AC_TONES), eq = new Float64Array(mags.length);
+  for (let k = 0; k < AC_TONES; k++) gain[k] = (mags[k] + mags[AC_TONES + k]) / 2;
+  const sorted = Array.from(gain).sort((a, b) => a - b), med = (sorted[31] + sorted[32]) / 2;
+  const floor = 0.25 * med + 1e-12;
+  for (let r = 0; r < rows; r++) for (let k = 0; k < AC_TONES; k++) eq[r * AC_TONES + k] = mags[r * AC_TONES + k] / Math.max(gain[k], floor);
+  return eq;
+}
+function acNibbles(mags, nbytes) { // tone magnitudes -> hard bytes + per-byte confidence
+  const s = acNSymbols(nbytes), m = 4 * s, eq = acEqualise(mags), off = (AC_NTRAIN + AC_NHEADER) * AC_TONES;
+  const nib = new Int32Array(m), conf = new Float64Array(m);
+  for (let sy = 0; sy < s; sy++) for (let g = 0; g < AC_GROUPS; g++) {
+    const o = off + sy * AC_TONES + g * AC_GSIZE;
+    let bi = 0; for (let k = 1; k < AC_GSIZE; k++) if (eq[o + k] > eq[o + bi]) bi = k;
+    let second = 0; for (let k = 0; k < AC_GSIZE; k++) if (k !== bi && eq[o + k] > second) second = eq[o + k];
+    nib[sy * 4 + g] = AC_GRAY_INV[bi]; conf[sy * 4 + g] = eq[o + bi] / (second + 1e-12);
+  }
+  const src = acSlotIndex(m), fn = new Int32Array(m), fc = new Float64Array(m).fill(1e9);
+  for (let p = 0; p < m; p++) { fn[src[p]] = nib[p]; fc[src[p]] = conf[p]; }
+  const hard = new Uint8Array(nbytes), bconf = new Float64Array(nbytes);
+  for (let i = 0; i < nbytes; i++) { hard[i] = (fn[2 * i] << 4) | fn[2 * i + 1]; bconf[i] = Math.min(fc[2 * i], fc[2 * i + 1]); }
+  return { hard, bconf };
+}
+const AC_ERASE_TRIES = [0, 6, 12, 18, 24, 30];
+function rsDecodeErased(chunk, conf) { // erasure-aware decode of one chunk (mirrors acoustic._rs_correct)
+  if (chunk.length <= NSYM) return null;
+  const ranked = Array.from(conf, (c, i) => i).sort((a, b) => conf[a] - conf[b] || a - b), tried = new Set();
+  for (const e of AC_ERASE_TRIES) {
+    const pos = ranked.slice(0, e).filter(i => conf[i] < 4).sort((a, b) => a - b), key = pos.join(',');
+    if (tried.has(key)) continue;
+    tried.add(key);
+    const m = rsDecodeChunk(chunk, pos);
+    if (m) return m;
+  }
+  return null;
+}
+
+/** Decode the first valid acoustic frame in a recording, or null. */
+function acousticDecode(x, sr, log) {
+  const rx = new AcousticRx(sr), step = 4096;
+  const tryFrames = frames => {
+    for (const f of frames) {
+      const fr = parseFrame(f);
+      if (fr) return { kind: 'acoustic', mode: fr.mode, modeName: MODE_NAMES[fr.mode], ptype: fr.ptype, version: fr.version, payload: fr.payload };
+    }
+    return null;
+  };
+  for (let i = 0; i < x.length; i += step) {
+    const r = tryFrames(rx.feed(x.subarray(i, Math.min(x.length, i + step))));
+    if (r) return r;
+  }
+  const r = tryFrames(rx.flush());
+  log('acoustic: ' + (r ? 'frame decoded' : 'no valid burst'));
+  return r;
+}
+
 /* ---------- Offline decode of a whole recording ---------- */
-function decodeBuffer(x, sr, log) {
+function decodeBuffer(x, sr, log, opts) {
   log = log || function () {};
   if (!(x instanceof Float32Array)) x = Float32Array.from(x);
   if (x.length < sr * 0.3) return null;
+  // Acoustic first: its chirp search rejects other audio cheaply, while the legacy demods are slow on long input.
+  if (!(opts && opts.acoustic === false)) { const a = acousticDecode(x, sr, log); if (a) return a; }
   const det = detectMode(x, sr);
   log('detect: ' + (det || 'unknown, trying all'));
   const cache = {};
@@ -645,6 +1096,7 @@ function resolveMode(name) {
   if (typeof name === 'number') return name;
   name = String(name || 'turbo').toLowerCase().replace(/^spectrum[-_ ]?/, '');
   if (name === 'spectrum' || name === '') name = 'turbo';
+  if (name === 'acoustic') name = 'acoustic_balanced';
   if (!(name in MODES)) throw new Error('unknown mode: ' + name);
   return MODES[name];
 }
@@ -652,6 +1104,7 @@ function encodeMessage(type, text, modeName, sr) {
   sr = sr || 44100;
   const mode = resolveMode(modeName), t = typeId(type);
   const frame = buildFrame(encodePayload(t, text), mode, t);
+  if (isAcousticMode(mode)) return acModulate(frame, AC_SPEED_BY_MODE[mode], sr); // single burst
   let burst;
   if (mode <= 2) burst = spectrumModulate(frame, MODE_NAMES[mode], sr);
   else burst = fskModulate(frame, sr, mode === 3 ? AFSK : ULTRA);
@@ -680,6 +1133,7 @@ class StreamDecoder {
   reset() {
     this.pre = []; this.seg = null; this.len = 0; this.floor = null; this.t = 0;
     this.lastActive = 0; this.lastTry = 0; this.recent = new Map();
+    this.ac = new AcousticRx(this.sr); this.acBudget = 3; this.acOn = false;
   }
   feed(chunk) {
     const sr = this.sr;
@@ -688,6 +1142,14 @@ class StreamDecoder {
     if (this.floor === null) this.floor = r;
     const active = r > Math.max(0.004, this.floor * 4);
     this.t += chunk.length / sr;
+    // Acoustic bursts: chirp search + incremental decode, a few ms of work per call.
+    for (const f of this.ac.feed(chunk, this.acBudget)) this._acousticFrame(f);
+    if (this.ac.active !== this.acOn) {
+      this.acOn = this.ac.active;
+      if (this.acOn) { this.seg = null; this.len = 0; this.pre = []; }
+      this.onState(this.acOn);
+    }
+    if (this.acOn) return r; // legacy segmenter idles while an acoustic burst is received
     const copy = Float32Array.from(chunk);
     if (!this.seg) {
       if (r < this.floor) this.floor = r; else this.floor += (r - this.floor) * 0.002;
@@ -705,7 +1167,15 @@ class StreamDecoder {
     if (this.seg && (quiet > 3 || this.len > 60 * sr)) this._drop();
     return r;
   }
-  flush() { if (this.seg) { this._attempt(); this._drop(); } }
+  flush() {
+    for (const f of this.ac.flush()) this._acousticFrame(f);
+    if (this.acOn) { this.acOn = false; this.onState(false); }
+    if (this.seg) { this._attempt(); this._drop(); }
+  }
+  _acousticFrame(raw) {
+    const fr = parseFrame(raw);
+    if (fr) this._deliver({ kind: 'acoustic', mode: fr.mode, modeName: MODE_NAMES[fr.mode], ptype: fr.ptype, version: fr.version, payload: fr.payload }, 0);
+  }
   _drop() { this.seg = null; this.len = 0; this.pre = []; this.onState(false); }
   _audio() {
     const out = new Float32Array(this.len); let o = 0;
@@ -714,11 +1184,14 @@ class StreamDecoder {
   }
   _attempt() {
     const audio = this._audio(), dur = audio.length / this.sr;
-    const res = decodeBuffer(audio, this.sr);
+    const res = decodeBuffer(audio, this.sr, undefined, { acoustic: false });
     if (!res) return;
+    this._drop();
+    this._deliver(res, dur);
+  }
+  _deliver(res, dur) {
     const key = res.mode + ':' + res.ptype + ':' + Array.from(res.payload).join(',');
     const until = this.recent.get(key);
-    this._drop();
     if (until !== undefined && this.t < until) { this.recent.set(key, this.t + 2 + dur); return; }
     this.recent.set(key, this.t + 2 + dur);
     for (const [k, v] of this.recent) if (v < this.t) this.recent.delete(k);
@@ -730,6 +1203,6 @@ class StreamDecoder {
 
 return { crc16, rsProtect, rsRecover, buildFrame, parseFrame, prefixEncode, prefixDecode, validateUrl,
   encodePayload, decodeMessage, decodeBuffer, encodeMessage, toWav, StreamDecoder,
-  spectrumModulate, spectrumDemod, fskModulate, bandpass, agc, lp2, crossings, detectMode, pyRound,
+  acModulate, AcousticRx, rsDecodeChunk, spectrumModulate, spectrumDemod, fskModulate, bandpass, agc, lp2, crossings, detectMode, pyRound,
   MODES, MODE_NAMES, TYPES };
 });

@@ -1,7 +1,8 @@
 """Top-level modem API: URL payload -> burst audio, and audio -> decoded frame.
 
-Every transmission is the same frame sent twice (each copy with its own pilot) with
-0.2 s of silence in between. :func:`receive` works offline on a full recording.
+Every Spectrum/AFSK/ultrasonic transmission is the same frame sent twice (each copy with
+its own pilot) with 0.2 s of silence in between; acoustic modes send a single burst.
+:func:`receive` works offline on a full recording.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ from numpy.typing import NDArray
 
 from baudspectrum.codec import framing, prefix
 from baudspectrum.codec.types import Frame, Mode, PayloadType
-from baudspectrum.modem import afsk, detect, spectrum, ultrasonic
+from baudspectrum.modem import acoustic, afsk, detect, spectrum, ultrasonic
 from baudspectrum.rx import security
 
 SAMPLE_RATE = 44100
@@ -36,10 +37,19 @@ class _Demod(Protocol):
 def mode_from(cfg_mode: str, speed: str) -> Mode:
     """Map the configured mode name and spectrum speed to a :class:`Mode`.
 
-    ``cfg_mode`` is ``afsk``, ``ultrasonic`` or anything else (``spectrum``/``auto``),
-    which selects the Spectrum modem at ``speed`` (``rom``, ``turbo`` or ``hyper``).
+    ``cfg_mode`` is ``afsk``, ``ultrasonic``, ``acoustic`` (``speed`` ``fast``, ``balanced``
+    or ``robust``; a Spectrum speed name selects ``balanced``) or anything else
+    (``spectrum``/``auto``), which selects the Spectrum modem at ``speed`` (``rom``,
+    ``turbo`` or ``hyper``).
     """
     name = cfg_mode.lower()
+    if name == "acoustic":
+        by_acoustic = {
+            "fast": Mode.ACOUSTIC_FAST,
+            "balanced": Mode.ACOUSTIC_BALANCED,
+            "robust": Mode.ACOUSTIC_ROBUST,
+        }
+        return by_acoustic.get(speed.lower(), Mode.ACOUSTIC_BALANCED)
     if name == "afsk":
         return Mode.AFSK
     if name == "ultrasonic":
@@ -58,6 +68,8 @@ def mode_from(cfg_mode: str, speed: str) -> Mode:
 def _modulate(frame: bytes, mode: Mode, sr: int) -> NDArray[np.float32]:
     if mode in _SPEED:
         return spectrum.modulate(frame, _SPEED[mode], sr)
+    if acoustic.is_acoustic(mode):
+        return acoustic.modulate(frame, acoustic.speed_of(mode), sr)
     if mode is Mode.AFSK:
         return afsk.modulate(frame, sr)
     return ultrasonic.modulate(frame, sr)
@@ -66,6 +78,8 @@ def _modulate(frame: bytes, mode: Mode, sr: int) -> NDArray[np.float32]:
 def _make_demod(mode: Mode, sr: int) -> _Demod:
     if mode in _SPEED:
         return spectrum.Demod(sr)
+    if acoustic.is_acoustic(mode):
+        return acoustic.Demod(sr)
     if mode is Mode.AFSK:
         return afsk.Demod(sr)
     return ultrasonic.Demod(sr)
@@ -74,9 +88,11 @@ def _make_demod(mode: Mode, sr: int) -> _Demod:
 def transmit(
     payload: bytes, mode: Mode, ptype: PayloadType = PayloadType.URL
 ) -> NDArray[np.float32]:
-    """Frame ``payload`` of type ``ptype`` for ``mode``; return the two-burst transmission."""
+    """Frame ``payload`` for ``mode``; two bursts (acoustic modes: a single burst)."""
     frame = framing.build(payload, mode, ptype)
     burst = _modulate(frame, mode, SAMPLE_RATE)
+    if acoustic.is_acoustic(mode):
+        return burst
     gap = np.zeros(round(GAP_S * SAMPLE_RATE), dtype=np.float32)
     return np.concatenate([burst, gap, burst]).astype(np.float32)
 
@@ -91,7 +107,12 @@ def receive(x: NDArray[np.float32], sr: int = SAMPLE_RATE) -> Frame | None:
     detected = _detect(samples, sr)
     order = [detected] if detected is not None else []
     order += [m for m in Mode if m != detected]
+    tried_acoustic = False
     for mode in order:
+        if acoustic.is_acoustic(mode):
+            if tried_acoustic:  # one acoustic demod identifies the speed itself
+                continue
+            tried_acoustic = True
         for raw in _demodulate(mode, samples, sr):
             frame = framing.parse(raw)
             if frame is not None:

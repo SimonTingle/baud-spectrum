@@ -1,12 +1,20 @@
 """Speaker -> room -> microphone channel simulator for robustness testing."""
+
 from __future__ import annotations
 
 import numpy as np
 from scipy import signal
 
 
-def room(x: np.ndarray, rt60: float, drr_db: float, sr: int = 44100, snr_db: float = 40.0,
-         seed: int = 0, clock_ppm: float = 0.0) -> np.ndarray:
+def room(
+    x: np.ndarray,
+    rt60: float,
+    drr_db: float,
+    sr: int = 44100,
+    snr_db: float = 40.0,
+    seed: int = 0,
+    clock_ppm: float = 0.0,
+) -> np.ndarray:
     """Band-limit like a laptop speaker, convolve with an exponential-decay room IR, add noise."""
     rng = np.random.default_rng(seed)
     b, a = signal.butter(2, [250, 9000], btype="band", fs=sr)

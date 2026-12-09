@@ -45,6 +45,12 @@ _SPECTRUM_BY_SPEED = {
     "turbo": Mode.SPECTRUM_TURBO,
     "hyper": Mode.SPECTRUM_HYPER,
 }
+_ACOUSTIC_BY_SPEED = {
+    "fast": Mode.ACOUSTIC_FAST,
+    "balanced": Mode.ACOUSTIC_BALANCED,
+    "robust": Mode.ACOUSTIC_ROBUST,
+}
+_ACOUSTIC_MODES = tuple(_ACOUSTIC_BY_SPEED.values())
 
 
 @dataclass
@@ -61,6 +67,14 @@ class _Demod(Protocol):
     def flush(self) -> list[bytes]: ...
 
 
+class _ChirpDemod(_Demod, Protocol):
+    @property
+    def active(self) -> bool: ...
+
+    @property
+    def mode(self) -> Mode | None: ...
+
+
 def _fixed_mode(cfg: Config) -> Mode | None:
     """Return the mode forced by ``cfg.mode``, or None for auto detection."""
     if cfg.mode == "auto":
@@ -74,6 +88,8 @@ def _fixed_mode(cfg: Config) -> Mode | None:
         return Mode.AFSK
     if cfg.mode == "ultrasonic":
         return Mode.ULTRASONIC
+    if cfg.mode == "acoustic":
+        return _ACOUSTIC_BY_SPEED.get(cfg.speed, Mode.ACOUSTIC_BALANCED)
     raise ValueError(f"unknown listen mode: {cfg.mode!r}")
 
 
@@ -117,6 +133,7 @@ class _Listener:
         detector: Detector,
         make_demod: Callable[[Mode], _Demod],
         clock: Callable[[], float] = time.monotonic,
+        acoustic: _ChirpDemod | None = None,
     ) -> None:
         self._emit = on_event
         self._opener = opener
@@ -124,6 +141,8 @@ class _Listener:
         self._detector = detector
         self._make_demod = make_demod
         self._clock = clock
+        self._acoustic = acoustic  # chirp-sync acoustic demod running alongside the Detector
+        self._acoustic_live = False
         self._demod: _Demod | None = None
         self._fixed = False
         self._replay: deque[np.ndarray] = deque(maxlen=REPLAY_CHUNKS)
@@ -144,6 +163,19 @@ class _Listener:
         x = self._agc.process(raw)
 
         frames: list[bytes] = []
+        if self._acoustic is not None and self._demod is None:
+            # Auto mode: the acoustic chirp search runs on every block; while a burst is
+            # being received the pilot Detector is held off (its tones would false-trigger).
+            frames = self._acoustic.feed(x)
+            live = self._acoustic.active
+            if live and not self._acoustic_live:
+                self._emit(Event("mode", self._acoustic.mode))
+            self._acoustic_live = live
+            if live or frames:
+                self._replay.clear()
+                for data in frames:
+                    await self._handle(data)
+                return
         if self._demod is None:
             self._replay.append(x)
             mode = self._detector.feed(x)
@@ -166,6 +198,11 @@ class _Listener:
 
     async def finish(self) -> None:
         """Flush the demodulator and, in auto mode, return to detection."""
+        if self._acoustic is not None and self._demod is None:
+            for data in self._acoustic.flush():
+                await self._handle(data)
+            self._acoustic_live = False
+            return
         if self._demod is None:
             return
         frames = self._demod.flush()
@@ -218,11 +255,13 @@ async def run(
 ) -> None:
     """Listen on the configured input device until the stream ends or is cancelled."""
     from baudspectrum.io import audio
-    from baudspectrum.modem import afsk, agc, detect, spectrum, ultrasonic
+    from baudspectrum.modem import acoustic, afsk, agc, detect, spectrum, ultrasonic
 
     def make_demod(mode: Mode) -> _Demod:
         if mode in _SPECTRUM_MODES:
             return spectrum.Demod(SR)
+        if mode in _ACOUSTIC_MODES:
+            return acoustic.Demod(SR)
         if mode is Mode.AFSK:
             return afsk.Demod(SR)
         return ultrasonic.Demod(SR)
@@ -234,6 +273,7 @@ async def run(
         agc.AGC(sr=SR),
         detect.Detector(sr=SR),
         make_demod,
+        acoustic=acoustic.Demod(SR) if fixed is None else None,
     )
     try:
         if fixed is not None:

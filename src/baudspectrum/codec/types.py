@@ -14,6 +14,9 @@ class Mode(IntEnum):
     SPECTRUM_HYPER = 2
     AFSK = 3
     ULTRASONIC = 4
+    ACOUSTIC_FAST = 5
+    ACOUSTIC_BALANCED = 6
+    ACOUSTIC_ROBUST = 7
 
 
 class PayloadType(IntEnum):

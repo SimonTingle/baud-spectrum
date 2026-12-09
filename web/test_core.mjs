@@ -139,6 +139,110 @@ print(f.mode.name, f.ptype, pl.decode(f.ptype, f.payload).text.replace('\\n', '|
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
+// ---- acoustic modes (docs/protocol.md section 12) ----
+const AC = ['fast', 'balanced', 'robust'];
+const AC_TEXT = 'Acoustic modem test: the quick brown fox jumps over the lazy dog 0123456789.';
+{
+  for (const sp of AC) for (const sr of [44100, 48000]) {
+    const r = BS.decodeBuffer(BS.encodeMessage('text', AC_TEXT, 'acoustic_' + sp, sr), sr);
+    check(r, 'text', AC_TEXT); assert.equal(r.modeName, 'acoustic_' + sp); assert.equal(r.mode, { fast: 5, balanced: 6, robust: 7 }[sp]);
+    ok(`js roundtrip acoustic_${sp} @${sr}`);
+  }
+  for (const type of Object.keys(SAMPLES)) {
+    check(BS.decodeBuffer(BS.encodeMessage(type, SAMPLES[type], 'acoustic_fast', SR), SR), type, SAMPLES[type]);
+    ok(`js roundtrip acoustic_fast/${type}`);
+  }
+  assert.equal(BS.encodeMessage('text', 'x', 'acoustic', SR).length, BS.encodeMessage('text', 'x', 'acoustic_balanced', SR).length);
+  // erasure-aware RS: 32 erasures + 0 errors, and 10 erasures + 11 errors, are correctable
+  const msg = Uint8Array.from({ length: 100 }, (_, i) => (i * 37 + 5) & 255), enc = BS.rsProtect(msg);
+  const bad = Uint8Array.from(enc), er = []; for (let i = 0; i < 32; i++) { er.push(i * 4); bad[i * 4] ^= 0xA5; }
+  assert.deepEqual(Array.from(BS.rsDecodeChunk(bad, er)), Array.from(msg));
+  assert.equal(BS.rsDecodeChunk(bad, []), null);
+  const bad2 = Uint8Array.from(enc), er2 = [];
+  for (let i = 0; i < 10; i++) { er2.push(3 + i * 7); bad2[3 + i * 7] ^= 0x3C; }
+  for (let i = 0; i < 11; i++) bad2[1 + i * 7 + 1] ^= 0x81;
+  assert.deepEqual(Array.from(BS.rsDecodeChunk(bad2, er2)), Array.from(msg));
+  ok('RS erasure decode (32 erasures; 10 erasures + 11 errors)');
+  // 20 s robust message decodes in < 3 s
+  const long = 'The quick brown fox jumps over the lazy dog. '.repeat(6).slice(0, 260);
+  const x = BS.encodeMessage('text', long, 'acoustic_robust', SR);
+  assert.ok(x.length / SR > 19.5 && x.length / SR < 22, 'long burst ' + x.length / SR);
+  const t0 = performance.now(), r = BS.decodeBuffer(x, SR), dt = performance.now() - t0;
+  check(r, 'text', long); assert.ok(dt < 3000, `decode took ${dt.toFixed(0)} ms`);
+  ok(`20 s robust message decodes in ${dt.toFixed(0)} ms`);
+}
+if (have) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bsac-'));
+  const gen = `
+import sys, numpy as np, soundfile as sf
+from scipy import signal
+import room_sim
+from baudspectrum import modem
+from baudspectrum.codec import framing, payload as pl
+from baudspectrum.codec.types import Mode, PayloadType
+from baudspectrum.modem import acoustic
+d, text = sys.argv[1], sys.argv[2]
+M = {'fast': Mode.ACOUSTIC_FAST, 'balanced': Mode.ACOUSTIC_BALANCED, 'robust': Mode.ACOUSTIC_ROBUST}
+pay = pl.encode(pl.Payload(PayloadType.TEXT, text))
+lead = np.zeros(int(0.4 * 44100), np.float32)
+for s, mode in M.items():
+    x = modem.transmit(pay, mode, PayloadType.TEXT)
+    sf.write(f'{d}/ac_{s}.wav', x, 44100)
+    np.asarray(x, dtype='<f4').tofile(f'{d}/ac_{s}.f32')
+    rt, drr = (0.2, 10) if s == 'fast' else (0.3, 6)
+    sf.write(f'{d}/ac_{s}_room.wav', room_sim.room(np.concatenate([lead, x]), rt, drr, snr_db=20, seed=1), 44100)
+    if s != 'fast':
+        sf.write(f'{d}/ac_{s}_48k.wav', signal.resample_poly(x, 160, 147).astype(np.float32), 48000)
+fr = framing.build(pay, Mode.ACOUSTIC_BALANCED, PayloadType.TEXT)
+np.asarray(acoustic.modulate(fr, 'balanced', 48000), dtype='<f4').tofile(f'{d}/ac_balanced_48k_enc.f32')
+x = modem.transmit(pay, Mode.ACOUSTIC_BALANCED, PayloadType.TEXT)
+sf.write(f'{d}/ac_balanced_clock.wav', room_sim.room(np.concatenate([lead, x]), 0.1, 10, snr_db=30, seed=2, clock_ppm=1000), 44100)
+`;
+  execFileSync('python3', ['-c', gen, dir, AC_TEXT], { stdio: ['ignore', 'inherit', 'inherit'], env: { ...process.env, PYTHONPATH: path.join(here, '..', 'tools') + path.delimiter + (process.env.PYTHONPATH || '') } });
+  const f32 = f => new Float32Array(new Uint8Array(fs.readFileSync(f)).buffer);
+  for (const sp of AC) {
+    const ref = f32(path.join(dir, `ac_${sp}.f32`)), mine = BS.encodeMessage('text', AC_TEXT, 'acoustic_' + sp, SR);
+    assert.equal(mine.length, ref.length, sp + ' length');
+    let md = 0; for (let i = 0; i < ref.length; i++) md = Math.max(md, Math.abs(ref[i] - mine[i]));
+    assert.ok(md < 1e-4, `acoustic_${sp} max diff ${md}`);
+    ok(`js encode matches python waveform acoustic_${sp} (max diff ${md.toExponential(1)})`);
+  }
+  { const ref = f32(path.join(dir, 'ac_balanced_48k_enc.f32')), mine = BS.encodeMessage('text', AC_TEXT, 'acoustic_balanced', 48000);
+    assert.equal(mine.length, ref.length);
+    let md = 0; for (let i = 0; i < ref.length; i++) md = Math.max(md, Math.abs(ref[i] - mine[i]));
+    assert.ok(md < 1e-4, `48k max diff ${md}`); ok('js encode matches python waveform acoustic_balanced @48000'); }
+  for (const sp of AC) {
+    const { x, sr } = readWav(path.join(dir, `ac_${sp}.wav`));
+    const r = BS.decodeBuffer(x, sr); check(r, 'text', AC_TEXT); assert.equal(r.modeName, 'acoustic_' + sp);
+    ok(`python wav acoustic_${sp} decodes in JS`);
+  }
+  for (const [sp, name] of [['fast', 'room RT60 0.2 / DRR +10 / SNR 20'], ['balanced', 'room RT60 0.3 / DRR +6 / SNR 20'], ['robust', 'room RT60 0.3 / DRR +6 / SNR 20']]) {
+    const { x, sr } = readWav(path.join(dir, `ac_${sp}_room.wav`));
+    check(BS.decodeBuffer(x, sr), 'text', AC_TEXT); ok(`acoustic_${sp} under ${name}`);
+  }
+  for (const sp of ['balanced', 'robust']) {
+    const { x, sr } = readWav(path.join(dir, `ac_${sp}_48k.wav`)); assert.equal(sr, 48000);
+    check(BS.decodeBuffer(x, sr), 'text', AC_TEXT); ok(`acoustic_${sp} python wav resampled to 48 kHz`);
+  }
+  { const { x, sr } = readWav(path.join(dir, 'ac_balanced_clock.wav'));
+    check(BS.decodeBuffer(x, sr), 'text', AC_TEXT); ok('acoustic_balanced with +1000 ppm clock error (end-chirp ratio)'); }
+  const rx2 = `
+import sys, soundfile as sf
+from baudspectrum import modem
+from baudspectrum.codec import payload as pl
+x, sr = sf.read(sys.argv[1], dtype='float32')
+f = modem.receive(x, sr)
+print(f.mode.name, pl.decode(f.ptype, f.payload).text)
+`;
+  for (const sp of AC) {
+    const file = path.join(dir, `js_ac_${sp}.wav`);
+    fs.writeFileSync(file, BS.toWav(BS.encodeMessage('text', AC_TEXT, 'acoustic_' + sp, SR), SR));
+    const out = execFileSync('python3', ['-c', rx2, file], { encoding: 'utf8' }).trim();
+    assert.equal(out, 'ACOUSTIC_' + sp.toUpperCase() + ' ' + AC_TEXT); ok(`python decodes js wav acoustic_${sp}`);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
 // ---- noise / negative ----
 {
   let seed = 7; const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
@@ -160,6 +264,25 @@ print(f.mode.name, f.ptype, pl.decode(f.ptype, f.payload).text.replace('\\n', '|
     assert.equal(got.length, 1, `${mode}/${type} fired ${got.length}x`);
     assert.equal(got[0][0].type, type); assert.equal(got[0][0].text, type === 'url' ? BS.validateUrl(SAMPLES[type]) : SAMPLES[type]);
     ok(`StreamDecoder 1024-chunks ${mode}/${type} fires once`);
+  }
+  { // acoustic bursts through the live decoder: 1024- and 128-sample chunks, 44.1 and 48 kHz
+    for (const [sp, chunk, sr] of [['fast', 1024, SR], ['balanced', 1024, SR], ['robust', 1024, SR], ['balanced', 128, SR], ['balanced', 1024, 48000], ['robust', 128, 48000]]) {
+      const x = BS.encodeMessage('text', AC_TEXT, 'acoustic_' + sp, sr);
+      const lead = sr * 1, all = new Float32Array(lead + x.length + sr * 2);
+      all.set(x, lead);
+      for (let i = 0; i < all.length; i++) all[i] += (rnd() - 0.5) * 0.002;
+      const got = [], sd = new BS.StreamDecoder(sr, (m, r) => got.push([m, r]));
+      let worst = 0;
+      for (let i = 0; i + chunk <= all.length; i += chunk) {
+        const t0 = performance.now(); sd.feed(all.subarray(i, i + chunk)); worst = Math.max(worst, performance.now() - t0);
+      }
+      assert.equal(got.length, 1, `acoustic_${sp} fired ${got.length}x before flush`);
+      sd.flush();
+      assert.equal(got.length, 1, `acoustic_${sp} fired ${got.length}x`);
+      assert.equal(got[0][0].type, 'text'); assert.equal(got[0][0].text, AC_TEXT); assert.equal(got[0][1].modeName, 'acoustic_' + sp);
+      assert.ok(worst < 40, `worst feed ${worst.toFixed(1)} ms`);
+      ok(`StreamDecoder acoustic_${sp} ${chunk}-chunks @${sr} fires once (worst feed ${worst.toFixed(1)} ms)`);
+    }
   }
   { // two different messages back to back are both reported
     const a = BS.encodeMessage('text', 'first', 'turbo', SR), b = BS.encodeMessage('text', 'second', 'turbo', SR);

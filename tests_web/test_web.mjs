@@ -28,7 +28,9 @@ const CASES = [
   { type: 'url', text: 'https://www.simontingle.com', expect: 'https://www.simontingle.com' },
   { type: 'text', text: 'hello tape', expect: 'hello tape' },
   { type: 'wifi', text: 'WIFI:T:WPA;S:TESTNET;P:hunter2;;', expect: 'TESTNET' },
-  { type: 'vcard', text: 'BEGIN:VCARD\nVERSION:3.0\nFN:ADA LOVELACE\nEND:VCARD', expect: 'ADA LOVELACE' }
+  { type: 'vcard', text: 'BEGIN:VCARD\nVERSION:3.0\nFN:ADA LOVELACE\nEND:VCARD', expect: 'ADA LOVELACE' },
+  // Acoustic burst (chirp sync, 64-tone MFSK) played with 1 s of silence around it.
+  { type: 'text', key: 'acoustic', mode: 'acoustic_balanced', text: 'hello acoustic', expect: 'hello acoustic' }
 ];
 
 const failures = [];
@@ -63,10 +65,15 @@ function serve() {
 function generateWavs(dir) {
   const files = {};
   for (const c of CASES) {
-    const samples = BS.encodeMessage(c.type, c.text, 'turbo', SR);
-    const file = path.join(dir, c.type + '.wav');
+    let samples = BS.encodeMessage(c.type, c.text, c.mode || 'turbo', SR);
+    if (c.mode) { // silence around the burst so the looped capture has a clean gap
+      const padded = new Float32Array(samples.length + 2 * SR);
+      padded.set(samples, SR);
+      samples = padded;
+    }
+    const file = path.join(dir, (c.key || c.type) + '.wav');
     fs.writeFileSync(file, BS.toWav(samples, SR));
-    files[c.type] = file;
+    files[c.key || c.type] = file;
   }
   return files;
 }
@@ -101,7 +108,7 @@ async function skipBoot(page) {
 }
 
 async function decodeCase(browser, origin, c, wavFile, shot) {
-  console.log(`decode ${c.type}`);
+  console.log(`decode ${c.key || c.type}`);
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1 });
   await context.grantPermissions(['microphone'], { origin });
   const errors = [];
@@ -120,7 +127,7 @@ async function decodeCase(browser, origin, c, wavFile, shot) {
   await page.waitForFunction((needle) => document.getElementById('log').textContent.includes(needle),
     c.expect, { timeout: 20000 }).catch(() => {});
   const logText = await page.textContent('#log');
-  check(logText.includes(c.expect), `${c.type}: #log shows "${c.expect}"`);
+  check(logText.includes(c.expect), `${c.key || c.type}: #log shows "${c.expect}"`);
 
   if (c.type === 'url') {
     // Clicking the decoded link runs the confirm flow; the accepted dialog reaches the stubbed window.open.
@@ -138,8 +145,8 @@ async function decodeCase(browser, origin, c, wavFile, shot) {
   }
 
   const v = await cspViolations(page);
-  check(v.length === 0, `${c.type}: no CSP violations${v.length ? ' -> ' + v.join(' | ') : ''}`);
-  check(errors.length === 0, `${c.type}: no page errors${errors.length ? ' -> ' + errors.join(' | ') : ''}`);
+  check(v.length === 0, `${c.key || c.type}: no CSP violations${v.length ? ' -> ' + v.join(' | ') : ''}`);
+  check(errors.length === 0, `${c.key || c.type}: no page errors${errors.length ? ' -> ' + errors.join(' | ') : ''}`);
   await context.close();
 }
 
@@ -256,9 +263,9 @@ async function main() {
       const c = CASES[i];
       const browser = await chromium.launch({
         headless: true,
-        args: [...launchArgs, `--use-file-for-fake-audio-capture=${wavs[c.type]}`]
+        args: [...launchArgs, `--use-file-for-fake-audio-capture=${wavs[c.key || c.type]}`]
       });
-      try { await decodeCase(browser, origin, c, wavs[c.type], i === 1); }
+      try { await decodeCase(browser, origin, c, wavs[c.key || c.type], i === 1); }
       finally { await browser.close(); }
     }
     const recBrowser = await chromium.launch({
