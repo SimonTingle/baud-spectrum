@@ -26,6 +26,7 @@ from baudspectrum.modem import sim as channel
 SAMPLE_RATE = 44100
 _MARKER_NAME = "autostart-installed"
 _SPEEDS = ("rom", "turbo", "hyper")
+_ACOUSTIC_SPEEDS = ("fast", "balanced", "robust")
 _SPECTRUM_SPEEDS = frozenset({Mode.SPECTRUM_ROM, Mode.SPECTRUM_TURBO, Mode.SPECTRUM_HYPER})
 _PAYLOAD_TYPES = {
     "url": PayloadType.URL,
@@ -68,15 +69,16 @@ def _speed_literal(speed: str) -> Literal["rom", "turbo", "hyper"]:
 @click.option(
     "--mode",
     "mode_name",
-    type=click.Choice(["spectrum", "afsk", "ultrasonic"]),
+    type=click.Choice(["spectrum", "afsk", "ultrasonic", "acoustic"]),
     default=None,
     help="Modulation (default: config mode, else spectrum).",
 )
 @click.option(
     "--speed",
-    type=click.Choice(_SPEEDS),
+    type=click.Choice(_SPEEDS + _ACOUSTIC_SPEEDS),
     default=None,
-    help="Spectrum speed factor (default: config speed).",
+    help="Spectrum speed rom|turbo|hyper (default: config speed); "
+    "acoustic speed fast|balanced|robust (default: balanced).",
 )
 @click.option("--out", type=click.Path(dir_okay=False, path_type=Path), help="Write a WAV file.")
 @click.option("--play", is_flag=True, help="Play the burst on the default output device.")
@@ -130,6 +132,8 @@ def encode(
     if no_theme:
         cfg = dataclasses.replace(cfg, theme=False)
     speed_name = speed or cfg.speed
+    if (mode_name or cfg.mode) == "acoustic" and speed_name not in _ACOUSTIC_SPEEDS:
+        speed_name = "balanced"
     try:
         mode = mode_from(mode_name or cfg.mode, speed_name)
         ptype = _PAYLOAD_TYPES[type_name]

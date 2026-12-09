@@ -204,3 +204,56 @@ For a 10-byte payload at default settings, burst length including pilot and tail
 For random data the average bit lasts 2565 T (mean of 1710 and 3420 T). That gives about 1.36 kbit/s (rom), 2.73 kbit/s (turbo) and 4.09 kbit/s (hyper). Overhead from pilot, sync, FEC and framing reduces the effective payload rate.
 
 AFSK and ultrasonic: 1200 and 600 baud. With UART framing (10 bits per byte), that is 120 and 60 bytes/s on the wire.
+
+## 12. Acoustic modes (`modem/acoustic.py`)
+
+Echo-proof 64-tone MFSK for speaker-to-microphone paths. Mode ids (low nibble of VERMODE): 5 `acoustic_fast`, 6 `acoustic_balanced`, 7 `acoustic_robust`. The frame is the unchanged v2 `framing.build` output (RS(255,223) chunks, CRC), sent **once** (no second burst). CLI: `--mode acoustic --speed fast|balanced|robust` (default balanced). All times are seconds, converted to samples with `round(t * sr)` (any `sr`); tone and chirp sample `n` of a segment uses `t = n / sr`.
+
+### 12.1 Parameters
+
+| | FAST | BALANCED | ROBUST |
+|---|---|---|---|
+| tone burst Ts | 0.022 | 0.045 | 0.090 |
+| guard Tg | 0.006 | 0.012 | 0.025 |
+| ramp (raised cosine, each end) | 0.002 | 0.003 | 0.004 |
+| rx window start after onset (delay) | 0.002 | 0.005 | 0.010 |
+| rx window length W | 0.020 | 0.040 | 0.080 |
+| first tone f0 (Hz) | 1000 | 1000 | 1000 |
+| spacing df (Hz) = n / W | 50 (n=1) | 75 (n=3) | 75 (n=6) |
+| top tone (Hz) | 4150 | 5725 | 5725 |
+| sync chirp | up | down | up then down |
+| symbol period Ts+Tg | 0.028 | 0.057 | 0.115 |
+
+Tone `k` (0..63) has frequency `f0 + k*df`. Group `g` (0..3) owns tones `16g..16g+15`. A data symbol carries 4 nibbles, nibble `g` selecting tone `16g + gray(v)` with `gray(v) = v ^ (v >> 1)`; all four tones are summed, each with amplitude `0.25`.
+
+### 12.2 Burst layout (all offsets from burst start)
+
+1. **Arpeggio** (flavour, 0.3 s): six 0.05 s square-wave notes at 523.25, 659.25, 880, 1046.5, 1318.5, 1760 Hz; sample = `0.25 * (sin(2*pi*f*n/sr) >= 0 ? 1 : -1)` times the taper below (2 ms), phase restarting at each note.
+2. **Silence 0.05 s.**
+3. **Sync chirp** (start = `s0`): sweeps of length 0.15 s, `phase(t) = 2*pi*(fa*t + (fb-fa)*t^2 / (2*0.15))`, `fa->fb` = 600->6000 (up) or 6000->600 (down), amplitude 0.9, Tukey-style taper `0.5-0.5*cos(pi*(i+0.5)/K)` over the first and last `K = round(0.01*sr)` samples. up = one up sweep, down = one down sweep, ROBUST = up sweep immediately followed by a down sweep (0.30 s).
+4. **Gap 0.03 s**, then symbols at `T_i = s0 + chirp_len + 0.03 + i*(Ts+Tg)` (sample start `round(T_i*sr)` computed from the float time, `i = 0..N-1`), with `N = 2 + 3 + S`:
+   - `i=0,1` **training**: all 64 tones, tone `k` = `0.25*0.5*sin(2*pi*f_k*t + pi*k^2/64)` times envelope;
+   - `i=2,3,4` **header**: the same 4 header nibbles each time (below), as data symbols;
+   - `i>=5` **data**, `S = ceil(nbytes/2)` symbols.
+   Each symbol is `Ts*sr` samples of tones times the envelope (raised-cosine taper of `round(ramp*sr)` samples at both ends, same formula as the chirp taper), then silence for the guard. Symbols are added into a zero buffer.
+5. **Gap 0.03 s**, **end chirp** (identical to the sync chirp), **tail silence 0.15 s**.
+6. The whole burst is scaled so its peak is 0.8.
+
+### 12.3 Header, interleaver, framing
+
+- `nbytes` = length of the RS-protected frame (8..2047). Header nibbles `[(nbytes>>8)&7, (nbytes>>4)&15, nbytes&15, (n0 + 3*n1 + 5*n2 + 10) & 15]`. Receiver sums the equalised tone magnitudes of the three header symbols, takes the argmax per group, rejects the burst if `n0 > 7` or the check nibble mismatches or `nbytes < 8`.
+- Frame bytes become nibbles (high nibble first), padded with zero nibbles to `M = 4*S`. Slot `p` (symbol `p//4`, group `p%4`) carries frame nibble `(p*a) mod M` where `a = int(M*0.6180339887) | 1`, then `a += 2` until `gcd(a, M) == 1`.
+
+### 12.4 Receiver
+
+1. **Detect**: matched filter (complex template `exp(j*phase)` times taper) of up, down and up+down templates. Up+down is scored as `(|c_up(s)| + |c_down(s+L)|)/sqrt(2)` (tolerates clock error), each `|c|` divided by `sqrt(template samples)`. Score per kind = that value times `sqrt(2)/sqrt(energy of the window)`; candidates need score >= 0.2; the kind with the largest unnormalised value wins; `s` = start sample. Decision waits until 0.33 s of audio follows `s`.
+2. Read training + header assuming the clock ratio 1; reject (resume search) if the header is invalid.
+3. Wait for the end chirp (searched within +-0.5 % + 0.02 s of its nominal position). Clock ratio `r = (end_pos - s0) / nominal_end_offset` (1.0 if score < 0.1 or |r-1| > 0.005). Rx samples per tx sample.
+4. Per symbol: window start `round(s0 + r*sr*(T_i_offset + delay))`, length `round(W*sr*r)`, rectangular; correlate with `exp(-2j*pi*n*f_k/r/sr)` for all 64 tones; magnitude `|c_k|`.
+5. Equalise: `g_k` = mean of the two training magnitudes; divide by `max(g_k, 0.25*median(g))`.
+6. Per group: argmax tone, nibble = `gray^-1`; confidence = best / second-best.
+7. De-interleave; byte confidence = min of its two nibbles. Per 255-byte RS chunk, try erasing the lowest-confidence `e` bytes with confidence < 4 for `e` in 0, 6, 12, 18, 24, 30 until `reedsolo` decodes; the clean message is re-protected and returned, so `framing.parse` accepts it (if every attempt fails the raw bytes are returned and parse rejects them).
+
+### 12.5 Measured
+
+Wire rate is 2 bytes per symbol period: FAST 71.4 B/s, BALANCED 35.1 B/s, ROBUST 17.4 B/s. A 260-character TEXT message is a 332-byte frame: burst 5.65 s / 10.61 s / 20.82 s (fixed overhead 1.0 / 1.15 / 1.7 s). Passes 5/5 seeds of `tools/room_sim.py` at every cell of the target table (FAST to RT60 0.2 s / DRR +10, BALANCED to 0.3 / +6, ROBUST to 0.4 / +3), also at SNR 15 dB, +-1000 ppm clock, 48 kHz input and x0.05 amplitude, and all combined. A 20.8 s ROBUST burst decodes in about 0.7 s CPU.
