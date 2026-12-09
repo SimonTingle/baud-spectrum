@@ -128,9 +128,43 @@ The web app lives in `web/` and runs in any modern browser with no install and n
 - **Feedback**: a beep and a short vibration on each successful decode.
 - **WAV drop zone**: drop a recording on the page to decode it.
 - **Encode tab**: choose type, text and mode, then play the audio or download it as WAV.
-- **Deploy**: intended to publish `web/` to GitHub Pages. The workflow is not yet in the repository.
+- **Deploy**: see [Deployment](#deployment).
 
 Tests: `node web/test_core.mjs` (needs Python with `baudspectrum` installed for the cross-checks).
+
+## Deployment
+
+1. **Domain and DNS.** The canonical host is read from `web/index.html` (currently `baud.simontingle.com`). `set_domain.mjs` has no default; to change it, run `node deploy/set_domain.mjs <host>`. It rewrites `index.html`, `robots.txt`, `sitemap.xml` and `.well-known/security.txt`. Then check `web/manifest.webmanifest` and the `Contact` and `Canonical` lines in `security.txt` by eye. Point the DNS record for the host at your server.
+2. **CapRover (Docker Swarm), recommended.** `captain-definition` builds `deploy/Dockerfile`.
+   - Create an app. Under **HTTP Settings**, set the container HTTP port to **8080**, then enable **HTTPS** and **Force HTTPS**. Browsers only allow the microphone over HTTPS.
+   - Deploy with `caprover deploy` from the repo root, or connect the GitHub repo and branch in the app's **Deployment** tab.
+   - CapRover has no read-only setting in its UI. The image runs as uid 101 and writes only under `/tmp`. For a read-only root filesystem with a `/tmp` tmpfs, use a Swarm service spec or stack file with `read_only: true` and `tmpfs: [/tmp]`. See [deploy/README-security.md](deploy/README-security.md).
+   - Health check: `GET /healthz` returns `ok`. The Dockerfile's `HEALTHCHECK` uses it.
+3. **Local test.** The authors have never run this `docker build`, so check it first:
+
+   ```sh
+   docker build -f deploy/Dockerfile -t baud-web .
+   docker run --rm -p 8080:8080 --read-only --tmpfs /tmp baud-web
+   curl -i localhost:8080/healthz
+   ```
+
+4. **GitHub Pages (alternative).** In **Settings → Pages**, set **Source** to **GitHub Actions**. `.github/workflows/pages.yml` uploads `web/` on push to `main`. It does not run `deploy/build.mjs` and does not set the nginx security headers (CSP, HSTS, Permissions-Policy and the rest). Use CapRover if you need them.
+5. **After deploy.**
+   - Check the headers at [securityheaders.com](https://securityheaders.com).
+   - Submit the apex domain at [hstspreload.org](https://hstspreload.org) only after the site has been served over HTTPS for a while. Preload is hard to undo.
+   - Submit `https://<host>/sitemap.xml` in Google Search Console and Bing Webmaster Tools.
+   - Run `https://<host>/` through Google's Rich Results Test.
+   - Open the page over HTTPS, tap **TAP TO LISTEN** and allow the microphone.
+6. **Tests before deploy.**
+
+   ```sh
+   pytest
+   node web/test_core.mjs
+   node tests_web/test_web.mjs
+   node tests_web/test_seo.mjs
+   ```
+
+   `test_core.mjs` needs Python with `baudspectrum` installed. `test_web.mjs` needs Playwright and Chromium.
 
 ## Robustness
 
@@ -147,6 +181,7 @@ Spectrum modes are checked with `sim.degrade` (white noise at a given SNR, measu
 - [docs/usage.md](docs/usage.md): CLI, configuration keys and Python API.
 - [docs/security.md](docs/security.md): validation, trust, rate limits and the threat model.
 - [docs/WEB_PLAN.md](docs/WEB_PLAN.md): web app design notes.
+- [Deployment](#deployment): domain, hosting and the checklist before going live.
 - [config.example.yaml](config.example.yaml): every configuration key with its default.
 
 ## Licence
