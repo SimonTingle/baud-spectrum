@@ -209,6 +209,12 @@
 
       <p id="status" class="status" role="status" aria-live="polite">READY</p>
 
+      <div class="row rec-row">
+        <button id="rec-btn" class="btn" type="button" disabled aria-describedby="rec-status">RECORD MIC</button>
+        <span id="rec-status" class="diag" role="status" aria-live="polite">BUFFERS 20 S WHILE LISTENING</span>
+      </div>
+      <p id="diag" class="diag" aria-live="polite">DIAG: NOT LISTENING</p>
+
       <div id="drop" class="drop-zone" role="button" tabindex="0" aria-describedby="drop-hint">
         <p id="drop-hint" class="drop-hint">DROP A WAV HERE OR TAP TO CHOOSE</p>
         <input id="wav-file" class="sr-only" type="file" accept=".wav,audio/wav">
@@ -259,6 +265,9 @@
             <option value="hyper">HYPER</option>
             <option value="afsk">AFSK</option>
             <option value="ultrasonic">ULTRASONIC</option>
+            <option value="acoustic_fast">ACOUSTIC FAST</option>
+            <option value="acoustic_balanced">ACOUSTIC BALANCED</option>
+            <option value="acoustic_robust">ACOUSTIC ROBUST</option>
           </select>
         </div>
 

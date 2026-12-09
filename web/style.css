@@ -406,6 +406,18 @@ body[data-tab="encode"] #panel-listen { display: none; }
   font-size: 0.9rem;
 }
 
+.rec-row {
+  gap: 0.5rem 0.75rem;
+}
+
+.diag {
+  margin: 0;
+  color: var(--white);
+  font-size: 0.75rem;
+  letter-spacing: 0.04em;
+  overflow-wrap: anywhere;
+}
+
 /* ---------- Meter ---------- */
 
 .meter {
