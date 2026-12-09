@@ -11,7 +11,13 @@ from baudspectrum.modem import sim as channel
 
 URL = "https://www.example.com/some/path/to/a/long/article-on-tape-modems.html?id=1234567890&ref=newsletter"
 
-MODES = [Mode.SPECTRUM_ROM, Mode.SPECTRUM_TURBO, Mode.SPECTRUM_HYPER, Mode.AFSK]
+MODES = [
+    Mode.SPECTRUM_ROM,
+    Mode.SPECTRUM_TURBO,
+    Mode.SPECTRUM_HYPER,
+    Mode.AFSK,
+    Mode.ULTRASONIC,
+]
 SNRS = [30, 20, 14]
 WOWS = [0, 1, 3]
 

@@ -143,6 +143,8 @@ The end half-pulse (945 T) is validated as a half-pulse but never completes a pa
 Same framing and burst structure as AFSK, with:
 
 - Mark 18000 Hz, space 19500 Hz, 600 baud.
+- Receiver (differs from AFSK): wow moves these tones by hundreds of Hz, so fixed-frequency correlators are not used. The band is mixed down around 18750 Hz and low-passed (41-tap FIR, 2.2 kHz cutoff). The instantaneous frequency is the phase advance of the one-bit-averaged lag-1 product, sliced against 18750 Hz times a tracked speed scale (EMA, 15 ms, updated from whichever tone the sample falls nearest to). Carrier detection, sync and framing are as for AFSK. The bit clock is additionally nudged by 0.2 of the timing error at every in-byte frequency transition, so 3 % speed error does not accumulate across a byte.
+- Channel simulator note: `sim.degrade` resamples with a Hann-windowed sinc (16 taps); linear interpolation attenuated 18-20 kHz tones by up to 15 dB depending on the fractional offset.
 
 ## 8. Mode detection (`modem/detect.py`)
 
