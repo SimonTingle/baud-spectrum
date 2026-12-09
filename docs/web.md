@@ -44,5 +44,5 @@ The repo root has `captain-definition` pointing at `deploy/Dockerfile` (nginx:al
 1. In CapRover create an app, enable **HTTPS** and **Force HTTPS** (browsers only allow the microphone on HTTPS).
 2. Deploy: `caprover deploy` from the repo root (or connect the GitHub repo/branch in the app's Deployment tab).
 `deploy/build.mjs <outDir>` (no deps) copies the runtime files, adds `integrity="sha384-..." crossorigin="anonymous"` to every local script/stylesheet and appends `?v=<8 hex of hash>`; it fails if a referenced file is missing. The page has no inline styles or scripts (strict CSP, no `'unsafe-inline'`); JS may set CSSOM styles (`el.style.x`) but never the `style` attribute.
-3. Container port is 80; health check path `/healthz`.
+3. **Container HTTP port must be 8080** (App Configs → Container HTTP Port). The default 80 gives a 502, because the unprivileged nginx listens on 8080. No separate health endpoint is used.
 `nginx.conf` sets a CSP, `Permissions-Policy: microphone=(self)` and no-cache on files. `tests_web/test_web.mjs` serves the page with these same headers, so a CSP change that breaks the app fails the browser test.

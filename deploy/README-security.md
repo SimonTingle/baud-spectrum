@@ -20,7 +20,6 @@ Files: `deploy/Dockerfile`, `deploy/nginx-main.conf` (http context), `deploy/ngi
 | gzip | nginx-main.conf | Text, JS, CSS, SVG, JSON, XML. Brotli is not in the stock image (needs `ngx_brotli`). |
 | Caching | nginx.conf | HTML: `no-cache`. Assets (`?v=`): 1 year, immutable. robots/sitemap/security.txt/manifest/icons: 1 h. |
 | Security headers | headers.conf | HSTS (2 years, includeSubDomains, preload), strict CSP, nosniff, no-referrer, Permissions-Policy, COOP/CORP same-origin, X-Frame-Options DENY. |
-| Health check | Dockerfile, nginx.conf | `GET /healthz` returns `ok`. |
 
 Crawlers: there is no user-agent rule, so Googlebot and Bingbot are not blocked. They are subject only to the generic per-IP limits. Static assets get a larger burst.
 
@@ -55,7 +54,7 @@ The `docker-entrypoint.sh` IPv6 step tries to edit `/etc/nginx/conf.d/default.co
 - Method and scanner behaviour: `curl -X POST -I https://<host>/` should return 405. `curl https://<host>/.env` should show an empty reply or connection reset (444).
 - Rate limit: send about 100 requests in a second. Some should return 429.
 - Logs: `docker service logs spectrum` (or the CapRover app log). Lines include the real client IP, status and `xff=`.
-- Local dry run: `docker build -f deploy/Dockerfile -t spectrum .` then `docker run --rm --read-only --tmpfs /tmp -p 8080:8080 spectrum`, then `curl -i localhost:8080/healthz`.
+- Local dry run: `docker build -f deploy/Dockerfile -t spectrum .` then `docker run --rm --read-only --tmpfs /tmp -p 8080:8080 spectrum`, then `curl -i localhost:8080/`.
 
 ## Response plan if under attack
 
