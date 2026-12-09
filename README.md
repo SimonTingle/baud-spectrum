@@ -139,13 +139,13 @@ Tests: `node web/test_core.mjs` (needs Python with `baudspectrum` installed for 
    - Create an app. Under **HTTP Settings**, set the container HTTP port to **8080**, then enable **HTTPS** and **Force HTTPS**. Browsers only allow the microphone over HTTPS.
    - Deploy with `caprover deploy` from the repo root, or connect the GitHub repo and branch in the app's **Deployment** tab.
    - CapRover has no read-only setting in its UI. The image runs as uid 101 and writes only under `/tmp`. For a read-only root filesystem with a `/tmp` tmpfs, use a Swarm service spec or stack file with `read_only: true` and `tmpfs: [/tmp]`. See [deploy/README-security.md](deploy/README-security.md).
-   - Health check: `GET /healthz` returns `ok`. The Dockerfile's `HEALTHCHECK` uses it.
+   - No separate health endpoint: nginx itself is the check (CapRover/Swarm see the container as up while nginx runs).
 3. **Local test.** The authors have never run this `docker build`, so check it first:
 
    ```sh
    docker build -f deploy/Dockerfile -t baud-web .
    docker run --rm -p 8080:8080 --read-only --tmpfs /tmp baud-web
-   curl -i localhost:8080/healthz
+   curl -i localhost:8080/
    ```
 
 4. **GitHub Pages (alternative).** In **Settings → Pages**, set **Source** to **GitHub Actions**. `.github/workflows/pages.yml` uploads `web/` on push to `main`. It does not run `deploy/build.mjs` and does not set the nginx security headers (CSP, HSTS, Permissions-Policy and the rest). Use CapRover if you need them.
