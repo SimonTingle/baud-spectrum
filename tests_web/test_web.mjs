@@ -191,7 +191,7 @@ async function modeSelectCheck(page) {
   const acoustic = ['acoustic_fast', 'acoustic_balanced', 'acoustic_robust'];
   const expectValues = ['rom', 'turbo', 'hyper', 'afsk', 'ultrasonic'].concat(acoustic.filter((m) => m in modes));
   const expectDefault = 'acoustic_balanced' in modes ? 'acoustic_balanced' : 'rom';
-  check(JSON.stringify(got.values) === JSON.stringify(expectValues),
+  check(JSON.stringify([...got.values].sort()) === JSON.stringify([...expectValues].sort()),
     `mode select: options ${got.values.join(',')} match core.js MODES`);
   check(got.value === expectDefault, `mode select: default is ${expectDefault} (got ${got.value})`);
 }

@@ -112,7 +112,7 @@
           "name": "What are the AFSK and ultrasonic modes?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "AFSK is a 1200 baud tone modem in the style of Bell 202. Ultrasonic uses 18 kHz and 19.5 kHz tones at 600 baud, which most people cannot hear."
+            "text": "AFSK is a 1200 baud tone modem in the style of Bell 202. Ultrasonic uses 18 kHz and 19.5 kHz tones at 600 baud, which most people cannot hear. Like the Spectrum modes, they are for audio cables and WAV files: room echo stops them decoding from a speaker. Use an ACOUSTIC mode for speaker to microphone."
           }
         },
         {
@@ -260,14 +260,18 @@
         <div class="field">
           <label for="enc-mode" class="label">MODE</label>
           <select id="enc-mode" class="select">
-            <option value="rom" selected>SPECTRUM ROM</option>
-            <option value="turbo">TURBO</option>
-            <option value="hyper">HYPER</option>
-            <option value="afsk">AFSK</option>
-            <option value="ultrasonic">ULTRASONIC</option>
-            <option value="acoustic_fast">ACOUSTIC FAST</option>
-            <option value="acoustic_balanced">ACOUSTIC BALANCED</option>
-            <option value="acoustic_robust">ACOUSTIC ROBUST</option>
+            <optgroup label="SPEAKER → MIC">
+              <option value="acoustic_fast">ACOUSTIC FAST (CLOSE RANGE)</option>
+              <option value="acoustic_balanced">ACOUSTIC BALANCED</option>
+              <option value="acoustic_robust">ACOUSTIC ROBUST (ACROSS A ROOM)</option>
+            </optgroup>
+            <optgroup label="CABLE / WAV ONLY">
+              <option value="rom" selected>SPECTRUM ROM (CABLE/WAV)</option>
+              <option value="turbo">SPECTRUM TURBO (CABLE/WAV)</option>
+              <option value="hyper">SPECTRUM HYPER (CABLE/WAV)</option>
+              <option value="afsk">AFSK 1200 (CABLE/WAV)</option>
+              <option value="ultrasonic">ULTRASONIC (CABLE/WAV)</option>
+            </optgroup>
           </select>
         </div>
 
@@ -321,6 +325,14 @@
 
   <section id="modes" class="landing-section">
     <h2>Modes</h2>
+    <h3>Speaker to microphone</h3>
+    <ul>
+      <li>ACOUSTIC FAST: about 70 bytes a second. Hold the phone close to the speaker.</li>
+      <li>ACOUSTIC BALANCED: about 35 bytes a second. The default; works in a normal room.</li>
+      <li>ACOUSTIC ROBUST: about 17 bytes a second. Survives strong room echo.</li>
+    </ul>
+    <h3>Cable or WAV file only</h3>
+    <p>These authentic retro modes are smeared by room echo, so use them over an audio cable, as WAV files or with tape emulators.</p>
     <ul>
       <li>SPECTRUM ROM: pulses at the timing of the ZX Spectrum tape loader. The slowest mode.</li>
       <li>SPECTRUM TURBO: the same pulses at twice the ROM speed.</li>
@@ -353,7 +365,7 @@
     <h3>Which speed should I pick?</h3>
     <p>Spectrum ROM is the slowest mode. Turbo and hyper send the same data faster, so try ROM first if a faster mode does not decode in a noisy room.</p>
     <h3>What are the AFSK and ultrasonic modes?</h3>
-    <p>AFSK is a 1200 baud tone modem in the style of Bell 202. Ultrasonic uses 18 kHz and 19.5 kHz tones at 600 baud, which most people cannot hear.</p>
+    <p>AFSK is a 1200 baud tone modem in the style of Bell 202. Ultrasonic uses 18 kHz and 19.5 kHz tones at 600 baud, which most people cannot hear. Like the Spectrum modes, they are for audio cables and WAV files: room echo stops them decoding from a speaker. Use an ACOUSTIC mode for speaker to microphone.</p>
     <h3>Do I need an account or an app?</h3>
     <p>No. Open the page in a modern browser and allow microphone access. There is no account, no install and no sign-up.</p>
     <h3>Is it free and open source?</h3>
