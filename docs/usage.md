@@ -138,7 +138,8 @@ Pad with silence before decoding, as the tests do. The demodulator needs a few m
 
 ```python
 from baudspectrum.io import tape
-tape.export(frame, "tzx", "hello.tzx", speed="turbo")   # also "tap" and "cdt"
+
+tape.export(frame, "tzx", "hello.tzx", speed="turbo")  # also "tap" and "cdt"
 ```
 
 ### Terminal UI and GUI
@@ -148,8 +149,8 @@ from baudspectrum import config
 from baudspectrum.ui import gui, tui
 
 cfg = config.load()
-tui.run_listen(cfg)   # Rich terminal listener
-gui.run(cfg)          # tkinter window: encode, play, save, listen, confirm
+tui.run_listen(cfg)  # Rich terminal listener
+gui.run(cfg)  # tkinter window: encode, play, save, listen, confirm
 ```
 
 ## Web decoder

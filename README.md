@@ -69,7 +69,7 @@ d = spectrum.Demod(sr)
 for raw in d.feed(x) + d.flush():
     frame = framing.parse(raw)
     if frame is not None:
-        print(prefix.decode(frame.payload))   # https://example.com/
+        print(prefix.decode(frame.payload))  # https://example.com/
 ```
 
 The same work from the command line:
