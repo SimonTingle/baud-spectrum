@@ -160,7 +160,7 @@ def run_listen(cfg: Config) -> None:
                 )
             finally:
                 live.start()
-            return answer == "y"
+            return bool(answer == "y")
 
         view.set_status("listening")
         try:
