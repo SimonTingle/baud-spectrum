@@ -1,0 +1,656 @@
+/* BAUD SPECTRUM - DOM glue. Depends on BS (core.js) and QR (qr.js).
+ * Received data only reaches the page through textContent, setAttribute, or a validated
+ * http(s) href. Nothing here uses innerHTML. */
+(function () {
+  'use strict';
+
+  var TYPES = ['url', 'text', 'wifi', 'vcard'];
+  var TYPE_LABEL = { url: 'URL', text: 'TEXT', wifi: 'WIFI', vcard: 'VCARD' };
+  var VISUALS = ['bars', 'scope', 'stripes', 'all'];
+  var ENCODE_LIMIT = { url: 256, text: 1024, wifi: 1024, vcard: 1024 };
+  var PLACEHOLDER = {
+    url: 'https://example.com/',
+    text: 'HELLO FROM THE SPECTRUM',
+    wifi: 'WIFI:T:WPA;S:MYNET;P:secret;;',
+    vcard: 'BEGIN:VCARD\nVERSION:3.0\nFN:ADA LOVELACE\nORG:ANALYTICAL ENGINE\nEND:VCARD'
+  };
+  var VCARD_KEYS = ['FN', 'TEL', 'EMAIL', 'ORG', 'URL', 'NOTE'];
+  var ENC_SR = 44100;
+  var LOG_MAX = 100;
+  var BAND_TOP_HZ = 22000;
+  var KEY = { log: 'bs_log', visual: 'bs_visual', trusted: 'bs_trusted' };
+  var COLOR = { bars: '#ffff00', scope: '#00ffff', marker: '#ff00ff' };
+  var WORKLET_SRC = "registerProcessor('bs-capture', class extends AudioWorkletProcessor {" +
+    " process(inputs) { var ch = inputs[0] && inputs[0][0];" +
+    " if (ch && ch.length) this.port.postMessage(ch.slice(0)); return true; } });";
+
+  function $(id) { return document.getElementById(id); }
+
+  function el(tag, attrs, text) {
+    var node = document.createElement(tag);
+    if (attrs) for (var k in attrs) node.setAttribute(k, attrs[k]);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function load(key, fallback) {
+    try {
+      var v = JSON.parse(localStorage.getItem(key));
+      return v === null ? fallback : v;
+    } catch (e) { return fallback; }
+  }
+
+  function save(key, value) {
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* storage full or blocked */ }
+  }
+
+  function safeUrl(s) {
+    try {
+      var u = new URL(s);
+      return (u.protocol === 'https:' || u.protocol === 'http:') ? u : null;
+    } catch (e) { return null; }
+  }
+
+  function utf8Len(s) { return new TextEncoder().encode(s).length; }
+
+  function audioCtxClass() { return window.AudioContext || window.webkitAudioContext; }
+
+  var ui = {
+    boot: $('boot'),
+    listen: $('listen-btn'),
+    visual: $('visual-select'),
+    modeLabel: $('mode-label'),
+    meter: $('level-meter'),
+    status: $('status'),
+    bars: $('bars'),
+    scope: $('scope'),
+    stripes: $('stripes'),
+    drop: $('drop'),
+    file: $('wav-file'),
+    copy: $('copy-log'),
+    clear: $('clear-log'),
+    log: $('log'),
+    logEmpty: document.querySelector('#log .log-empty'),
+    tabs: Array.prototype.slice.call(document.querySelectorAll('.tab')),
+    encForm: $('enc-form'),
+    encType: $('enc-type'),
+    encText: $('enc-text'),
+    encMode: $('enc-mode'),
+    encCount: $('enc-count'),
+    encPlay: $('enc-play'),
+    encWav: $('enc-wav'),
+    qr: $('qr'),
+    qrWrap: document.querySelector('.qr-wrap')
+  };
+  ui.stripeBars = Array.prototype.slice.call(ui.stripes.children);
+
+  function setStatus(text) { ui.status.textContent = text; }
+
+  // ---------- Boot ----------
+
+  function runBoot() {
+    var finished = false;
+    function finish() {
+      if (finished) return;
+      finished = true;
+      document.body.dataset.boot = 'off';
+    }
+    ui.boot.addEventListener('click', finish);
+    setTimeout(finish, 2400);
+  }
+
+  // ---------- Tabs and visual menu ----------
+
+  function selectTab(name) {
+    document.body.dataset.tab = name;
+    ui.tabs.forEach(function (t) { t.setAttribute('aria-selected', String(t.dataset.tab === name)); });
+  }
+
+  function setVisual(v) {
+    if (VISUALS.indexOf(v) < 0) v = 'bars';
+    document.body.dataset.visual = v;
+    ui.visual.value = v;
+    // style.css hides the stripes under "all"; an inline value wins, so ALL shows every visual.
+    ui.stripes.style.display = v === 'all' ? 'flex' : '';
+    save(KEY.visual, v);
+    if (!audio) clearVisuals();
+  }
+
+  // ---------- Shared AudioContext (beep, file decode, encode playback) ----------
+
+  var shared = null;
+  function sharedCtx() {
+    if (!shared) shared = new (audioCtxClass())();
+    if (shared.state === 'suspended') shared.resume().catch(function () {});
+    return shared;
+  }
+
+  function beep() {
+    try {
+      var ctx = sharedCtx(), t = ctx.currentTime;
+      var o = ctx.createOscillator(), g = ctx.createGain();
+      o.type = 'square';
+      o.frequency.value = 880;
+      g.gain.setValueAtTime(0.15, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.25);
+      o.connect(g);
+      g.connect(ctx.destination);
+      o.start(t);
+      o.stop(t + 0.25);
+    } catch (e) { /* no audio output available */ }
+  }
+
+  // ---------- Visuals ----------
+
+  var lastMode = null;
+  var lastMessageAt = -Infinity;
+  var lastSignalAt = -Infinity;
+
+  function topBin(len, sr) {
+    var binHz = sr / (2 * len);
+    return Math.max(1, Math.min(len, Math.floor(BAND_TOP_HZ / binHz)));
+  }
+
+  function maxOf(data, from, to) {
+    var m = 0;
+    for (var i = from; i < to; i++) if (data[i] > m) m = data[i];
+    return m;
+  }
+
+  function drawBars(freq, sr) {
+    var c = ui.bars, g = c.getContext('2d'), W = c.width, H = c.height, N = 64;
+    var top = topBin(freq.length, sr), bw = W / N;
+    g.fillStyle = '#000';
+    g.fillRect(0, 0, W, H);
+    g.fillStyle = COLOR.bars;
+    for (var i = 0; i < N; i++) {
+      var from = Math.floor(i * top / N);
+      var to = Math.max(from + 1, Math.floor((i + 1) * top / N));
+      var h = maxOf(freq, from, to) / 255 * H;
+      g.fillRect(i * bw + 1, H - h, bw - 2, h);
+    }
+    // Marker at the 18.75 kHz carrier used by the ultrasonic and spectrum modes.
+    if (18750 < BAND_TOP_HZ) {
+      g.fillStyle = COLOR.marker;
+      g.fillRect(Math.round(18750 / BAND_TOP_HZ * W), 0, 2, H);
+    }
+  }
+
+  function drawScope(time) {
+    var c = ui.scope, g = c.getContext('2d'), W = c.width, H = c.height;
+    g.fillStyle = '#000';
+    g.fillRect(0, 0, W, H);
+    g.strokeStyle = COLOR.scope;
+    g.lineWidth = 2;
+    g.beginPath();
+    var step = time.length / W;
+    for (var x = 0; x < W; x++) {
+      var y = (0.5 - time[Math.floor(x * step)] * 0.5) * H;
+      if (x === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    }
+    g.stroke();
+  }
+
+  function updateStripes(freq, sr) {
+    var top = topBin(freq.length, sr), N = ui.stripeBars.length;
+    for (var i = 0; i < N; i++) {
+      var from = Math.floor(i * top / N);
+      var to = Math.max(from + 1, Math.floor((i + 1) * top / N));
+      ui.stripeBars[i].style.setProperty('--level', (maxOf(freq, from, to) / 255).toFixed(3));
+    }
+  }
+
+  function updateMeter(time, now) {
+    var sum = 0, peak = 0;
+    for (var i = 0; i < time.length; i++) {
+      var v = time[i];
+      sum += v * v;
+      if (Math.abs(v) > peak) peak = Math.abs(v);
+    }
+    var db = 20 * Math.log10(Math.sqrt(sum / time.length) + 1e-9);
+    var level = Math.max(0, Math.min(100, Math.round((db + 60) / 60 * 100)));
+    ui.meter.style.setProperty('--level', String(level));
+    ui.meter.setAttribute('aria-valuenow', String(level));
+    ui.meter.classList.toggle('clip', peak >= 0.98);
+    if (db > -45) lastSignalAt = now;
+  }
+
+  function updateModeLabel(now) {
+    var text;
+    if (lastMode && now - lastMessageAt < 4000) text = lastMode;
+    else text = now - lastSignalAt < 1500 ? 'SIGNAL' : 'NO SIGNAL';
+    if (ui.modeLabel.textContent !== text) ui.modeLabel.textContent = text;
+  }
+
+  function clearVisuals() {
+    [ui.bars, ui.scope].forEach(function (c) {
+      var g = c.getContext('2d');
+      g.fillStyle = '#000';
+      g.fillRect(0, 0, c.width, c.height);
+    });
+    ui.stripeBars.forEach(function (b) { b.style.setProperty('--level', '0'); });
+    ui.meter.style.setProperty('--level', '0');
+    ui.meter.setAttribute('aria-valuenow', '0');
+    ui.meter.classList.remove('clip');
+  }
+
+  // ---------- Listening ----------
+
+  var audio = null;   // { ctx, stream, analyser, sink, decoder, raf, time, freq }
+  var starting = false;
+
+  function setListening(on) {
+    ui.listen.classList.toggle('listening', on);
+    ui.listen.setAttribute('aria-pressed', String(on));
+    ui.listen.textContent = on ? 'TAP TO STOP' : 'TAP TO LISTEN';
+  }
+
+  function frame() {
+    if (!audio) return;
+    var now = performance.now();
+    audio.analyser.getFloatTimeDomainData(audio.time);
+    audio.analyser.getByteFrequencyData(audio.freq);
+    updateMeter(audio.time, now);
+    updateModeLabel(now);
+    var v = ui.visual.value, sr = audio.ctx.sampleRate;
+    if (v === 'bars' || v === 'all') drawBars(audio.freq, sr);
+    if (v === 'scope' || v === 'all') drawScope(audio.time);
+    if (v === 'stripes' || v === 'all') updateStripes(audio.freq, sr);
+    audio.raf = requestAnimationFrame(frame);
+  }
+
+  // AudioWorklet from a Blob URL; ScriptProcessor if the worklet cannot load.
+  async function makeSink(ctx, decoder) {
+    if (ctx.audioWorklet) {
+      try {
+        var url = URL.createObjectURL(new Blob([WORKLET_SRC], { type: 'application/javascript' }));
+        try { await ctx.audioWorklet.addModule(url); } finally { URL.revokeObjectURL(url); }
+        var node = new AudioWorkletNode(ctx, 'bs-capture');
+        node.port.onmessage = function (e) { decoder.feed(e.data); };
+        return node;
+      } catch (e) { /* fall through to ScriptProcessor */ }
+    }
+    var sp = ctx.createScriptProcessor(4096, 1, 1);
+    sp.onaudioprocess = function (e) { decoder.feed(e.inputBuffer.getChannelData(0).slice()); };
+    return sp;
+  }
+
+  async function startListening() {
+    if (audio || starting) return;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setStatus('MICROPHONE NEEDS HTTPS');
+      return;
+    }
+    starting = true;
+    setStatus('REQUESTING MICROPHONE');
+    var stream = null, ctx = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+        video: false
+      });
+      ctx = new (audioCtxClass())();
+      await ctx.resume();
+      var source = ctx.createMediaStreamSource(stream);
+      var analyser = ctx.createAnalyser();
+      analyser.fftSize = 2048;
+      analyser.smoothingTimeConstant = 0.6;
+      analyser.minDecibels = -90;
+      analyser.maxDecibels = -10;
+      var mute = ctx.createGain();
+      mute.gain.value = 0;
+      mute.connect(ctx.destination);
+      var decoder = new BS.StreamDecoder(ctx.sampleRate,
+        function (msg, res) { acceptMessage(msg, res); },
+        function (active) { if (active) lastSignalAt = performance.now(); });
+      var sink = await makeSink(ctx, decoder);
+      source.connect(analyser);
+      source.connect(sink);
+      analyser.connect(mute);
+      sink.connect(mute);
+      audio = {
+        ctx: ctx, stream: stream, analyser: analyser, sink: sink, decoder: decoder, raf: 0,
+        time: new Float32Array(analyser.fftSize),
+        freq: new Uint8Array(analyser.frequencyBinCount)
+      };
+      setListening(true);
+      setStatus('LISTENING');
+      frame();
+    } catch (err) {
+      if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+      if (ctx) ctx.close().catch(function () {});
+      var name = err && err.name ? err.name : 'ERROR';
+      setStatus(name === 'NotAllowedError' ? 'MICROPHONE BLOCKED' : 'NO MICROPHONE: ' + name);
+    } finally {
+      starting = false;
+    }
+  }
+
+  function stopListening() {
+    if (!audio) return;
+    var a = audio;
+    audio = null;
+    cancelAnimationFrame(a.raf);
+    a.stream.getTracks().forEach(function (t) { t.stop(); });
+    if (a.sink.port) a.sink.port.onmessage = null;
+    a.ctx.close().catch(function () {});
+    setListening(false);
+    clearVisuals();
+    lastMode = null;
+    ui.modeLabel.textContent = 'NO SIGNAL';
+    setStatus('READY');
+  }
+
+  // ---------- Decoded messages ----------
+
+  // Accepts either a raw decode result (ptype/payload, from BS.decodeBuffer or StreamDecoder)
+  // or an already-decoded {type, text} message.
+  function toMessage(raw) {
+    var m;
+    try {
+      m = raw && typeof raw.ptype === 'number' && raw.payload ? BS.decodeMessage(raw) : raw;
+    } catch (e) { return null; }
+    if (!m || TYPES.indexOf(m.type) < 0 || typeof m.text !== 'string') return null;
+    return { type: m.type, text: m.text };
+  }
+
+  // raw: a decoded message, or a BS.decodeBuffer result (ptype/payload/modeName).
+  // info: the decodeBuffer result handed to StreamDecoder's callback as its second argument.
+  function acceptMessage(raw, info) {
+    var msg = toMessage(raw);
+    if (!msg) return false;
+    addLog(msg.type, msg.text);
+    lastMessageAt = performance.now();
+    var src = info || raw;
+    lastMode = src && src.modeName ? String(src.modeName).toUpperCase() : null;
+    setStatus('RECEIVED ' + TYPE_LABEL[msg.type]);
+    beep();
+    if (navigator.vibrate) navigator.vibrate(200);
+    return true;
+  }
+
+  // ---------- WAV drop zone ----------
+
+  function mixToMono(buf) {
+    var n = buf.length, ch = buf.numberOfChannels, out = new Float32Array(n);
+    for (var c = 0; c < ch; c++) {
+      var d = buf.getChannelData(c);
+      for (var i = 0; i < n; i++) out[i] += d[i] / ch;
+    }
+    return out;
+  }
+
+  async function decodeFile(file) {
+    setStatus('DECODING FILE');
+    try {
+      var audioBuf = await sharedCtx().decodeAudioData(await file.arrayBuffer());
+      var samples = mixToMono(audioBuf);
+      await new Promise(function (resolve) { setTimeout(resolve, 30); });
+      var r = BS.decodeBuffer(samples, audioBuf.sampleRate, function () {});
+      if (!r || !acceptMessage(r)) setStatus('NO MESSAGE IN FILE');
+    } catch (err) {
+      setStatus('COULD NOT READ FILE AS AUDIO');
+    }
+  }
+
+  // ---------- Log ----------
+
+  function readLog() {
+    var v = load(KEY.log, []);
+    if (!Array.isArray(v)) return [];
+    return v.filter(function (e) {
+      return e && TYPES.indexOf(e.type) >= 0 && typeof e.text === 'string' &&
+        typeof e.t === 'number' && isFinite(e.t);
+    }).slice(0, LOG_MAX);
+  }
+
+  function addLog(type, text) {
+    var list = readLog();
+    list.unshift({ t: Date.now(), type: type, text: text });
+    list.splice(LOG_MAX);
+    save(KEY.log, list);
+    renderLog(list);
+  }
+
+  function addField(dl, label, value, secret) {
+    dl.appendChild(el('dt', null, label));
+    var dd = el('dd', secret ? { class: 'secret', tabindex: '0' } : null, value);
+    if (secret) dd.addEventListener('click', function () { dd.classList.toggle('revealed'); });
+    dl.appendChild(dd);
+  }
+
+  function openUrl(href) {
+    var u = safeUrl(href);
+    if (!u) return;
+    var trusted = load(KEY.trusted, []);
+    if (!Array.isArray(trusted)) trusted = [];
+    if (trusted.indexOf(u.host) < 0) {
+      if (!confirm('Open this link?\n\n' + u.href + '\n\nYou have not opened links to ' + u.host + ' before.')) return;
+      trusted.push(u.host);
+      save(KEY.trusted, trusted);
+    }
+    window.open(u.href, '_blank', 'noopener,noreferrer');
+  }
+
+  function urlBody(text) {
+    var u = safeUrl(text);
+    if (!u) return el('p', { class: 'log-body' }, text);
+    var a = el('a', { class: 'log-link', href: u.href, rel: 'noopener noreferrer' }, text);
+    a.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      openUrl(u.href);
+    });
+    return a;
+  }
+
+  function parseWifi(text) {
+    var body = text.replace(/^WIFI:/i, '').replace(/;;$/, '');
+    var f = {};
+    (body.match(/(?:\\.|[^;\\])+/g) || []).forEach(function (tok) {
+      var i = tok.indexOf(':');
+      if (i > 0) f[tok.slice(0, i).toUpperCase()] = tok.slice(i + 1).replace(/\\(.)/g, '$1');
+    });
+    return f;
+  }
+
+  function wifiBody(text) {
+    var f = parseWifi(text);
+    var dl = el('dl', { class: 'fields' });
+    addField(dl, 'SSID', f.S || '');
+    addField(dl, 'AUTH', f.T || '');
+    addField(dl, 'PASS', f.P || '', true);
+    return dl;
+  }
+
+  function parseVcard(text) {
+    var out = [];
+    text.split(/\r?\n/).forEach(function (line) {
+      var m = /^([A-Za-z]+)(?:;[^:]*)?:(.*)$/.exec(line);
+      if (!m) return;
+      var key = m[1].toUpperCase();
+      if (VCARD_KEYS.indexOf(key) < 0) return;
+      out.push([key, m[2].replace(/\\n/gi, '\n').replace(/\\([,;\\])/g, '$1')]);
+    });
+    return out;
+  }
+
+  function downloadBlob(blob, name) {
+    var url = URL.createObjectURL(blob);
+    var a = el('a', { href: url, download: name });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+  }
+
+  function vcardBody(text) {
+    var fields = parseVcard(text);
+    var dl = el('dl', { class: 'fields' });
+    fields.forEach(function (f) { addField(dl, f[0], f[1]); });
+    var fn = fields.filter(function (f) { return f[0] === 'FN'; })[0];
+    var base = (fn ? fn[1] : 'contact').replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 40) || 'contact';
+    var btn = el('button', { class: 'btn log-download', type: 'button' }, 'DOWNLOAD .VCF');
+    btn.addEventListener('click', function () {
+      downloadBlob(new Blob([text], { type: 'text/vcard' }), base + '.vcf');
+    });
+    var row = el('div', { class: 'btn-row' });
+    row.appendChild(btn);
+    var frag = document.createDocumentFragment();
+    frag.appendChild(dl);
+    frag.appendChild(row);
+    return frag;
+  }
+
+  function renderItem(entry) {
+    var li = el('li', { class: 'log-item' });
+    li.dataset.type = entry.type;
+    var meta = el('div', { class: 'log-meta' });
+    var d = new Date(entry.t);
+    meta.appendChild(el('span', { class: 'tag' }, TYPE_LABEL[entry.type]));
+    meta.appendChild(el('time', { class: 'log-time', datetime: d.toISOString() }, d.toLocaleTimeString()));
+    li.appendChild(meta);
+    if (entry.type === 'url') li.appendChild(urlBody(entry.text));
+    else if (entry.type === 'text') li.appendChild(el('p', { class: 'log-body' }, entry.text));
+    else if (entry.type === 'wifi') li.appendChild(wifiBody(entry.text));
+    else li.appendChild(vcardBody(entry.text));
+    return li;
+  }
+
+  function renderLog(list) {
+    list = list || readLog();
+    ui.log.replaceChildren(ui.logEmpty);
+    list.forEach(function (e) { ui.log.appendChild(renderItem(e)); });
+    ui.logEmpty.hidden = list.length > 0;
+  }
+
+  // ---------- Encode tab ----------
+
+  function encodeText() {
+    var text = ui.encText.value;
+    return ui.encType.value === 'url' ? text.trim() : text;
+  }
+
+  function refreshEncode() {
+    var type = ui.encType.value, text = encodeText();
+    var bytes = utf8Len(text), limit = ENCODE_LIMIT[type];
+    var ok = bytes > 0 && bytes <= limit;
+    ui.encText.placeholder = PLACEHOLDER[type];
+    ui.encCount.textContent = bytes + ' / ' + limit + ' BYTES';
+    ui.encPlay.disabled = !ok;
+    ui.encWav.disabled = !ok;
+    var showQr = type === 'url' && ok && !!safeUrl(text);
+    ui.qrWrap.hidden = !showQr;
+    if (showQr) {
+      try { QR.draw(ui.qr, text); } catch (e) { ui.qrWrap.hidden = true; }
+    }
+  }
+
+  function encodeSamples() {
+    return BS.encodeMessage(ui.encType.value, encodeText(), ui.encMode.value, ENC_SR);
+  }
+
+  function encodeError(err) {
+    ui.encCount.textContent = 'ERROR: ' + (err && err.message ? err.message : String(err));
+  }
+
+  // ---------- Wiring ----------
+
+  function init() {
+    runBoot();
+
+    ui.tabs.forEach(function (t) {
+      t.addEventListener('click', function () { selectTab(t.dataset.tab); });
+    });
+
+    ui.visual.addEventListener('change', function () { setVisual(ui.visual.value); });
+
+    ui.listen.addEventListener('click', function () {
+      if (audio) stopListening(); else startListening();
+    });
+
+    ui.copy.addEventListener('click', async function () {
+      var list = readLog();
+      if (!list.length) { setStatus('LOG IS EMPTY'); return; }
+      var lines = list.map(function (e) {
+        return new Date(e.t).toISOString() + ' ' + TYPE_LABEL[e.type] + ' ' + e.text;
+      });
+      try {
+        await navigator.clipboard.writeText(lines.join('\n'));
+        setStatus('LOG COPIED');
+      } catch (err) {
+        setStatus('COPY FAILED');
+      }
+    });
+
+    ui.clear.addEventListener('click', function () {
+      if (!readLog().length) return;
+      if (!confirm('Clear the whole log?')) return;
+      save(KEY.log, []);
+      renderLog([]);
+      setStatus('LOG CLEARED');
+    });
+
+    // Drop zone: click, Enter or Space opens the file picker; drag and drop also works.
+    ui.drop.addEventListener('click', function (e) {
+      if (e.target === ui.file) return;
+      ui.file.click();
+    });
+    ui.drop.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); ui.file.click(); }
+    });
+    ['dragenter', 'dragover'].forEach(function (name) {
+      ui.drop.addEventListener(name, function (e) {
+        e.preventDefault();
+        ui.drop.classList.add('dragover');
+      });
+    });
+    ['dragleave', 'dragend', 'drop'].forEach(function (name) {
+      ui.drop.addEventListener(name, function () { ui.drop.classList.remove('dragover'); });
+    });
+    ui.drop.addEventListener('drop', function (e) {
+      e.preventDefault();
+      var f = e.dataTransfer && e.dataTransfer.files[0];
+      if (f) decodeFile(f);
+    });
+    // Stop the browser navigating to a file dropped outside the zone.
+    window.addEventListener('dragover', function (e) { e.preventDefault(); });
+    window.addEventListener('drop', function (e) { e.preventDefault(); });
+    ui.file.addEventListener('change', function () {
+      var f = ui.file.files[0];
+      ui.file.value = '';
+      if (f) decodeFile(f);
+    });
+
+    ui.encForm.addEventListener('submit', function (e) { e.preventDefault(); });
+    ui.encType.addEventListener('change', refreshEncode);
+    ui.encText.addEventListener('input', refreshEncode);
+
+    ui.encPlay.addEventListener('click', function () {
+      var samples;
+      try { samples = encodeSamples(); } catch (err) { encodeError(err); return; }
+      var ctx = sharedCtx();
+      var buf = ctx.createBuffer(1, samples.length, ENC_SR);
+      buf.copyToChannel(samples, 0);
+      var src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(ctx.destination);
+      src.start();
+      setStatus('PLAYING');
+    });
+
+    ui.encWav.addEventListener('click', function () {
+      try {
+        var bytes = BS.toWav(encodeSamples(), ENC_SR);
+        downloadBlob(new Blob([bytes], { type: 'audio/wav' }), 'baud-spectrum-' + ui.encType.value + '.wav');
+      } catch (err) { encodeError(err); }
+    });
+
+    setVisual(load(KEY.visual, 'bars'));
+    setListening(false);
+    clearVisuals();
+    renderLog();
+    refreshEncode();
+  }
+
+  init();
+})();

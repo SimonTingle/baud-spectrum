@@ -2,518 +2,158 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>baud-spectrum listener</title>
-<style>
-  html,body{margin:0;height:100%;background:#000;color:#000;
-    font-family:"ZX Spectrum","Courier New",ui-monospace,Menlo,Consolas,monospace;}
-  #border{box-sizing:border-box;min-height:100%;padding:28px;background:#000;position:relative;}
-  #border::before{content:"";position:absolute;inset:0;opacity:0;transition:opacity .15s;
-    background:repeating-linear-gradient(0deg,#d00 0 14px,#0cd 14px 28px,#000 28px 34px,#ee0 34px 48px,#000 48px 54px);
-    background-size:100% 108px;}
-  #border.loading::before{opacity:1;animation:stripes .35s linear infinite;}
-  @keyframes stripes{from{background-position:0 0}to{background-position:0 108px}}
-  #screen{position:relative;background:#cfcfcf;min-height:calc(100vh - 56px);padding:16px 20px;box-sizing:border-box;
-    font-size:16px;line-height:1.35;}
-  h1{font-size:20px;margin:0 0 12px;text-transform:uppercase;letter-spacing:1px;}
-  button,.filebtn{font:inherit;background:#000;color:#fff;border:0;padding:8px 14px;cursor:pointer;margin:4px 8px 4px 0;
-    text-transform:uppercase;display:inline-block;}
-  button:hover,.filebtn:hover{background:#00c;}
-  #status{margin:12px 0;font-weight:bold;}
-  #meter{height:10px;background:#888;margin:8px 0;max-width:420px}
-  #meter i{display:block;height:100%;width:0;background:#00c;}
-  #result{margin:14px 0;padding:10px;background:#fff;word-break:break-all;display:none;border:2px solid #000;}
-  #result a{color:#00c;font-weight:bold;}
-  #log{font-size:13px;white-space:pre-wrap;max-height:200px;overflow:auto;border-top:2px solid #000;margin-top:12px;padding-top:6px;}
-  small{display:block;margin-top:10px;}
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
+<title>BAUD SPECTRUM</title>
+<link rel="stylesheet" href="style.css">
 </head>
-<body>
-<div id="border"><div id="screen">
-  <h1>baud-spectrum</h1>
-  <button id="start">Start listening</button>
-  <label class="filebtn">Decode WAV file<input id="wav" type="file" accept="audio/*,.wav" hidden></label>
-  <div id="status">Idle.</div>
-  <div id="meter"><i></i></div>
-  <div id="result"></div>
-  <div id="log"></div>
-  <small>Decoding runs entirely in this page. URLs are only opened after you confirm (or if the domain is already trusted).</small>
-</div></div>
+<body data-boot="on" data-tab="listen" data-visual="bars">
 
-<script id="core">
-/* Core DSP + codec. No DOM access; evaluated by web/test_decoder.mjs. */
-const BS = (function () {
-'use strict';
-const SR = 44100;
+<!-- Boot screen: shown first, hidden by setting body[data-boot="off"] -->
+<div id="boot" class="boot" role="status" aria-live="polite">
+  <pre class="boot-text">
+<span class="boot-line" style="--d:0s">BAUD SPECTRUM BASIC 2.0</span>
+<span class="boot-line" style="--d:0.3s">&#169; 1982 Sinclair Research Ltd</span>
 
-/* ---------- Reed-Solomon (GF(2^8), prim 0x11d, fcr=0, generator 2) ---------- */
-const EXP = new Uint8Array(512), LOG = new Uint8Array(256);
-(function () {
-  let x = 1;
-  for (let i = 0; i < 255; i++) { EXP[i] = x; LOG[x] = i; x <<= 1; if (x & 0x100) x ^= 0x11d; }
-  for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255];
-})();
-const gmul = (a, b) => (a === 0 || b === 0) ? 0 : EXP[LOG[a] + LOG[b]];
-const gdiv = (a, b) => a === 0 ? 0 : EXP[(LOG[a] + 255 - LOG[b]) % 255];
-const NSYM = 32;
+<span class="boot-line" style="--d:0.8s">RAM TOP 32768</span>
+<span class="boot-line" style="--d:1.1s">LOADING PROTOCOL V2 ....... OK</span>
+<span class="boot-line" style="--d:1.4s">TUNING SPECTRUM ........... OK</span>
+<span class="boot-line" style="--d:1.7s">&gt; <span class="boot-cursor">_</span></span>
+  </pre>
+  <div class="boot-stripes loading" aria-hidden="true"></div>
+</div>
 
-function rsDecodeChunk(r) {
-  const n = r.length;
-  if (n <= NSYM || n > 255) return null;
-  const S = new Array(NSYM).fill(0);
-  let bad = false;
-  for (let j = 0; j < NSYM; j++) {
-    let s = 0;
-    for (let i = 0; i < n; i++) s = gmul(s, EXP[j]) ^ r[i];
-    S[j] = s; if (s) bad = true;
-  }
-  if (!bad) return r.slice(0, n - NSYM);
-  // Berlekamp-Massey (coefficients lowest degree first)
-  let C = [1], B = [1], L = 0, m = 1, b = 1;
-  for (let k = 0; k < NSYM; k++) {
-    let d = S[k];
-    for (let i = 1; i <= L; i++) d ^= gmul(C[i] || 0, S[k - i]);
-    if (d === 0) { m++; continue; }
-    const T = C.slice();
-    const coef = gdiv(d, b);
-    while (C.length < B.length + m) C.push(0);
-    for (let i = 0; i < B.length; i++) C[i + m] ^= gmul(coef, B[i]);
-    if (2 * L <= k) { L = k + 1 - L; B = T; b = d; m = 1; } else m++;
-  }
-  while (C.length && C[C.length - 1] === 0) C.pop();
-  if (C.length - 1 !== L || L > NSYM / 2) return null;
-  const omega = [];
-  for (let k = 0; k < NSYM; k++) {
-    let v = 0;
-    for (let i = 0; i <= k && i < C.length; i++) v ^= gmul(S[k - i], C[i]);
-    omega.push(v);
-  }
-  const out = Uint8Array.from(r);
-  let found = 0;
-  for (let p = 0; p < n; p++) {
-    const xi = EXP[(255 - p) % 255]; // X^-1
-    let lv = 0, xp = 1;
-    for (let i = 0; i < C.length; i++) { lv ^= gmul(C[i], xp); xp = gmul(xp, xi); }
-    if (lv !== 0) continue;
-    let ov = 0; xp = 1;
-    for (let i = 0; i < omega.length; i++) { ov ^= gmul(omega[i], xp); xp = gmul(xp, xi); }
-    let dv = 0; xp = 1; // formal derivative: odd-degree terms
-    for (let i = 1; i < C.length; i += 2) { dv ^= gmul(C[i], xp); xp = gmul(xp, gmul(xi, xi)); }
-    if (dv === 0) return null;
-    const e = gmul(EXP[p], gdiv(ov, dv)); // X^(1-fcr), fcr=0
-    out[n - 1 - p] ^= e;
-    found++;
-  }
-  if (found !== L) return null;
-  for (let j = 0; j < NSYM; j++) { // verify
-    let s = 0;
-    for (let i = 0; i < n; i++) s = gmul(s, EXP[j]) ^ out[i];
-    if (s) return null;
-  }
-  return out.slice(0, n - NSYM);
-}
+<div id="app" class="app">
 
-function rsRecover(bytes) {
-  const parts = [];
-  for (let off = 0; off < bytes.length; off += 255) {
-    const d = rsDecodeChunk(bytes.slice(off, off + 255));
-    if (!d) return null;
-    parts.push(d);
-  }
-  let len = 0; for (const p of parts) len += p.length;
-  const res = new Uint8Array(len); let o = 0;
-  for (const p of parts) { res.set(p, o); o += p.length; }
-  return res;
-}
+  <header class="app-header">
+    <div class="rainbow" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+    <h1 class="title">BAUD SPECTRUM</h1>
+    <p class="subtitle">ACOUSTIC DATA RECEIVER / TRANSMITTER</p>
+  </header>
 
-function crc16(b) {
-  let crc = 0xFFFF;
-  for (let i = 0; i < b.length; i++) {
-    crc ^= b[i] << 8;
-    for (let k = 0; k < 8; k++) crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) & 0xFFFF : (crc << 1) & 0xFFFF;
-  }
-  return crc;
-}
+  <nav class="tabs" role="tablist" aria-label="Sections">
+    <button id="tab-listen" class="tab" type="button" role="tab" aria-selected="true" aria-controls="panel-listen" data-tab="listen">LISTEN</button>
+    <button id="tab-encode" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-encode" data-tab="encode">ENCODE</button>
+  </nav>
 
-function parseFrame(data) {
-  const core = rsRecover(data);
-  if (!core || core.length < 6 || core[0] !== 0x42 || core[1] !== 0x53) return null;
-  const vm = core[2];
-  if ((vm >> 4) !== 1 || (vm & 15) > 3) return null;
-  const len = core[3];
-  if (core.length !== 6 + len) return null;
-  const crc = (core[core.length - 2] << 8) | core[core.length - 1];
-  if (crc16(core.slice(2, core.length - 2)) !== crc) return null;
-  return { mode: vm & 15, payload: core.slice(4, 4 + len) };
-}
+  <main class="main">
 
-/* ---------- Prefix table / URL ---------- */
-const PREFIXES = {
-  0x80: 'https://www.', 0x81: 'https://', 0x82: 'http://www.', 0x83: 'http://',
-  0x84: '.com/', 0x85: '.com', 0x86: '.org/', 0x87: '.org', 0x88: '.net/', 0x89: '.net',
-  0x8A: '.co.uk/', 0x8B: '.co.uk', 0x8C: '.io/', 0x8D: '.io',
-  0x8E: 'youtube.com/watch?v=', 0x8F: 'github.com/', 0x90: 'index.html', 0x91: '?utm_source='
-};
-function prefixDecode(b) {
-  let s = '';
-  for (const c of b) {
-    if (c >= 0x20 && c <= 0x7E) s += String.fromCharCode(c);
-    else if (PREFIXES[c] !== undefined) s += PREFIXES[c];
-    else throw new Error('bad payload byte 0x' + c.toString(16));
-  }
-  return s;
-}
-function validateUrl(u) {
-  if (typeof u !== 'string') throw new Error('invalid URL');
-  if (u.length > 256) throw new Error('URL too long');
-  if (/[\s\u0000-\u001f\u007f-￿]/.test(u)) throw new Error('URL has whitespace/control/non-ASCII characters');
-  if (!/^https?:\/\/[^\/?#]+/i.test(u)) throw new Error('URL scheme must be http or https');
-  let parsed;
-  try { parsed = new URL(u); } catch (e) { throw new Error('unparseable URL'); }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('URL scheme must be http or https');
-  return u;
-}
+    <!-- LISTEN tab -->
+    <section id="panel-listen" class="panel panel-listen" role="tabpanel" aria-labelledby="tab-listen">
 
-/* ---------- DSP helpers ---------- */
-function resample(x, from, to) {
-  if (from === to) return x;
-  const r = from / to;
-  let src = x;
-  if (r >= 1.5) { // crude anti-alias: moving average
-    const w = Math.round(r), y = new Float32Array(x.length);
-    let acc = 0;
-    for (let i = 0; i < x.length; i++) { acc += x[i]; if (i >= w) acc -= x[i - w]; y[i] = acc / Math.min(w, i + 1); }
-    src = y;
-  }
-  const n = Math.floor(x.length / r), out = new Float32Array(n);
-  for (let i = 0; i < n; i++) {
-    const p = i * r, k = Math.floor(p), f = p - k;
-    out[i] = src[k] * (1 - f) + (k + 1 < src.length ? src[k + 1] : src[k]) * f;
-  }
-  return out;
-}
+      <button id="listen-btn" class="big-btn" type="button" aria-pressed="false">TAP TO LISTEN</button>
 
-function biquad(x, type, f, q, sr) {
-  const w0 = 2 * Math.PI * Math.min(f, sr * 0.45) / sr, c = Math.cos(w0), al = Math.sin(w0) / (2 * q);
-  let b0, b1, b2;
-  if (type === 'lp') { b0 = (1 - c) / 2; b1 = 1 - c; b2 = b0; } else { b0 = (1 + c) / 2; b1 = -(1 + c); b2 = b0; }
-  const a0 = 1 + al, a1 = -2 * c / a0, a2 = (1 - al) / a0;
-  b0 /= a0; b1 /= a0; b2 /= a0;
-  const y = new Float32Array(x.length);
-  let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-  for (let i = 0; i < x.length; i++) {
-    const v = b0 * x[i] + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
-    x2 = x1; x1 = x[i]; y2 = y1; y1 = v; y[i] = v;
-  }
-  return y;
-}
-const lp4 = (x, f, sr) => biquad(biquad(x, 'lp', f, 0.5412, sr), 'lp', f, 1.3066, sr);
-const hp2 = (x, f, sr) => biquad(x, 'hp', f, 0.7071, sr);
-const lp2 = (x, f, sr) => biquad(x, 'lp', f, 0.7071, sr);
-// 4th-order (2nd-order HP + 2nd-order LP) Butterworth band-pass
-const bandpass = (x, lo, hi, sr) => lp2(hp2(x, lo, sr), hi, sr);
+      <div class="row">
+        <label for="visual-select" class="label">VISUAL</label>
+        <select id="visual-select" class="select">
+          <option value="bars" selected>BARS</option>
+          <option value="scope">SCOPE</option>
+          <option value="stripes">STRIPES</option>
+          <option value="all">ALL</option>
+        </select>
+      </div>
 
-function agc(x, sr, target) {
-  target = target || 0.5;
-  const y = new Float32Array(x.length), atk = 1 - Math.exp(-1 / (0.01 * sr)), dec = Math.exp(-1 / (0.5 * sr));
-  let env = 0;
-  for (let i = 0; i < x.length; i++) {
-    const a = Math.abs(x[i]);
-    env = a > env ? env + (a - env) * atk : env * dec;
-    if (a > env) env = a;
-    y[i] = x[i] * target / Math.max(env, 0.01);
-  }
-  return y;
-}
+      <div class="meter">
+        <span id="mode-label" class="mode-label">NO SIGNAL</span>
+        <div id="level-meter" class="level-meter" role="meter" aria-label="Input level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="--level:0">
+          <span class="level-fill"></span>
+        </div>
+      </div>
 
-function crossings(x, h) {
-  const t = []; let state = 0, cand = -1;
-  for (let i = 1; i < x.length; i++) {
-    const a = x[i - 1], b = x[i];
-    if ((a <= 0) !== (b <= 0)) cand = i - 1 + a / (a - b);
-    if (state !== 1 && b > h) { if (state !== 0 && cand >= 0) t.push(cand); state = 1; }
-    else if (state !== -1 && b < -h) { if (state !== 0 && cand >= 0) t.push(cand); state = -1; }
-  }
-  return t;
-}
+      <div class="visuals">
+        <canvas id="bars" class="vis vis-bars" width="512" height="160" aria-label="Spectrum bars"></canvas>
+        <canvas id="scope" class="vis vis-scope" width="512" height="160" aria-label="Oscilloscope"></canvas>
+        <div id="stripes" class="vis vis-stripes" aria-label="Stripe level">
+          <span class="vis-bar" style="--level:0"></span>
+          <span class="vis-bar" style="--level:0"></span>
+          <span class="vis-bar" style="--level:0"></span>
+          <span class="vis-bar" style="--level:0"></span>
+          <span class="vis-bar" style="--level:0"></span>
+          <span class="vis-bar" style="--level:0"></span>
+          <span class="vis-bar" style="--level:0"></span>
+          <span class="vis-bar" style="--level:0"></span>
+        </div>
+      </div>
 
-/* ---------- Spectrum demod: x is bandpassed + AGC'd ---------- */
-function spectrumDemod(x, sr) {
-  const t = crossings(x, 0.05), frames = [], gapMax = 0.005 * sr;
-  let st = 0, n = 0, m = 0, pilot = 0, bits = [], half = null;
-  const finish = () => {
-    const nb = bits.length >> 3;
-    if (nb > 0) {
-      const o = new Uint8Array(nb);
-      for (let i = 0; i < nb; i++) { let v = 0; for (let k = 0; k < 8; k++) v = (v << 1) | bits[i * 8 + k]; o[i] = v; }
-      frames.push(o);
-    }
-    st = 0; n = 0; bits = []; half = null;
-  };
-  for (let i = 1; i < t.length; i++) {
-    const p = t[i] - t[i - 1];
-    if (st === 0) {
-      if (n === 0) { m = p; n = 1; }
-      else if (Math.abs(p - m) < 0.25 * m) { m += (p - m) / (n + 1); n++; }
-      else if (n >= 200 && p < 0.4 * m) { pilot = m; st = 1; }
-      else { n = 1; m = p; }
-    } else if (st === 1) { // second sync half-pulse
-      if (p > 0.15 * pilot && p < 0.55 * pilot) st = 2; else { st = 0; n = 1; m = p; }
-    } else {
-      if (p > gapMax || p > 1.2 * pilot || p < 0.15 * pilot) { finish(); n = 1; m = p; continue; }
-      if (half === null) half = p;
-      else {
-        const q = half / p;
-        if (q < 0.6 || q > 1.67) { finish(); n = 1; m = p; continue; }
-        bits.push((half + p) / pilot > 1.1826 ? 1 : 0);
-        half = null;
-      }
-    }
-  }
-  if (st === 2) finish();
-  return frames;
-}
+      <p id="status" class="status" role="status" aria-live="polite">READY</p>
 
-/* ---------- AFSK demod (1200 baud, mark 1200 / space 2200) ---------- */
-function afskDemod(x, sr, markHz, spaceHz, baud) {
-  markHz = markHz || 1200; spaceHz = spaceHz || 2200; baud = baud || 1200;
-  const n = x.length, bl = sr / baud, N = Math.round(bl), H = N >> 1;
-  const cs = [markHz, spaceHz].map(f => {
-    const c = new Float64Array(n + 1), s = new Float64Array(n + 1), w = 2 * Math.PI * f / sr;
-    for (let i = 0; i < n; i++) { c[i + 1] = c[i] + x[i] * Math.cos(w * i); s[i + 1] = s[i] + x[i] * Math.sin(w * i); }
-    return [c, s];
-  });
-  const d = new Uint8Array(n);
-  for (let i = N - 1; i < n; i++) {
-    const e = cs.map(([c, s]) => { const a = c[i + 1] - c[i + 1 - N], b = s[i + 1] - s[i + 1 - N]; return a * a + b * b; });
-    d[i] = (e[0] > e[1] && e[0] > 1e-3 * N) ? 1 : 0;
-  }
-  const frames = [], minRun = Math.round(0.2 * sr);
-  let i = N;
-  while (i < n) {
-    let run = 0;
-    while (i < n) { if (d[i]) run++; else { if (run >= minRun) break; run = 0; } i++; }
-    if (i >= n) break;
-    let t0 = i - H;
-    const bytes = [];
-    for (;;) {
-      const at = k => Math.round(t0 + (k + 0.5) * bl + H);
-      if (at(9) >= n) { i = n; break; }
-      if (d[at(0)] !== 0 || d[at(9)] !== 1) break;
-      let v = 0;
-      for (let k = 0; k < 8; k++) v |= d[at(k + 1)] << k;
-      bytes.push(v);
-      let j = at(9);
-      const lim = j + Math.round(1.5 * bl);
-      while (j < lim && j < n && d[j]) j++;
-      if (j >= lim || j >= n) { i = Math.min(n, j); break; }
-      t0 = j - H; i = j;
-    }
-    if (bytes.length > 2 && bytes[0] === 0x2D && bytes[1] === 0xD4) frames.push(Uint8Array.from(bytes.slice(2)));
-    if (i <= 0) break;
-    i = Math.max(i, 1) + 1;
-  }
-  return frames;
-}
+      <div id="drop" class="drop-zone" role="button" tabindex="0" aria-describedby="drop-hint">
+        <p id="drop-hint" class="drop-hint">DROP A WAV HERE OR TAP TO CHOOSE</p>
+        <input id="wav-file" class="sr-only" type="file" accept=".wav,audio/wav">
+      </div>
 
-/* ---------- Mode detection by pilot ---------- */
-function detectMode(bp, sr) {
-  const t = crossings(bp, 0.05);
-  if (t.length < 20) return null;
-  const t0 = t[0] + 0.05 * sr, t1 = t[0] + 0.3 * sr, ps = [];
-  for (let i = 1; i < t.length && t[i] < t1; i++) if (t[i - 1] >= t0) ps.push(t[i] - t[i - 1]);
-  if (ps.length < 10) return null;
-  ps.sort((a, b) => a - b);
-  const T = ps[ps.length >> 1] * 3.5e6 / sr;
-  for (const [sp, ref] of [[1, 2168], [2, 1084], [3, 723]]) if (Math.abs(T - ref) < 0.12 * ref) return { kind: 'spectrum', speed: sp };
-  if (Math.abs(T - 1458) < 0.08 * 1458) return { kind: 'afsk' };
-  return null;
-}
+      <section class="log" aria-labelledby="log-title">
+        <header class="log-head">
+          <h2 id="log-title" class="log-title">LOG</h2>
+          <div class="btn-row">
+            <button id="copy-log" class="btn" type="button">COPY</button>
+            <button id="clear-log" class="btn" type="button">CLEAR</button>
+          </div>
+        </header>
 
-/* ---------- Full offline decode of one buffer (any sample rate) ---------- */
-function decodeBuffer(x, sr, log) {
-  log = log || function () {};
-  x = resample(x, sr, SR); sr = SR;
-  if (x.length < sr * 0.3) return null;
-  const bp = { 12000: agc(bandpass(x, 300, 12000, sr), sr), 16000: agc(bandpass(x, 300, 16000, sr), sr) };
-  const det = detectMode(bp[16000], sr);
-  log('detect: ' + (det ? det.kind + (det.speed ? ' speed x' + det.speed : '') : 'unknown, trying all'));
-  const plans = [];
-  if (det && det.kind === 'spectrum') plans.push(['spectrum', det.speed === 1 ? 12000 : 16000]);
-  if (det && det.kind === 'afsk') plans.push(['afsk', 16000]);
-  for (const p of [['spectrum', 16000], ['spectrum', 12000], ['afsk', 16000]])
-    if (!plans.some(q => q[0] === p[0] && q[1] === p[1])) plans.push(p);
-  for (const [kind, lp] of plans) {
-    const sig = bp[lp];
-    const frames = kind === 'spectrum' ? spectrumDemod(sig, sr) : afskDemod(sig, sr);
-    log(kind + '/' + lp + ': ' + frames.length + ' candidate burst(s)');
-    for (const f of frames) {
-      const fr = parseFrame(f);
-      if (!fr) { log('  burst of ' + f.length + ' bytes failed RS/magic/CRC'); continue; }
-      return { kind, mode: fr.mode, payload: fr.payload };
-    }
-  }
-  return null;
-}
+        <ul id="log" class="log-list">
+          <li class="log-empty" hidden>NO MESSAGES YET</li>
 
-function decodeToUrl(x, sr, log) {
-  const r = decodeBuffer(x, sr, log);
-  if (!r) return null;
-  const url = validateUrl(prefixDecode(r.payload));
-  return { url, kind: r.kind, mode: r.mode };
-}
+        </ul>
+      </section>
 
-/* ---------- Streaming segmenter: splits live audio into bursts ---------- */
-class Segmenter {
-  constructor(sr, onSegment, onState) {
-    this.sr = sr; this.onSegment = onSegment; this.onState = onState || function () {};
-    this.pre = []; this.seg = null; this.floor = null; this.lastActive = 0; this.t = 0; this.len = 0;
-  }
-  push(chunk) {
-    let s = 0; for (let i = 0; i < chunk.length; i++) s += chunk[i] * chunk[i];
-    const r = Math.sqrt(s / chunk.length);
-    if (this.floor === null) this.floor = r;
-    const thr = Math.max(0.004, this.floor * 4);
-    const active = r > thr;
-    this.t += chunk.length / this.sr;
-    if (!this.seg) {
-      if (r < this.floor) this.floor = r; else this.floor += (r - this.floor) * 0.002;
-      this.pre.push(chunk); if (this.pre.length > 6) this.pre.shift();
-      if (active) { this.seg = this.pre.slice(); this.len = this.seg.reduce((a, c) => a + c.length, 0); this.lastActive = this.t; this.onState(true); }
-    } else {
-      this.seg.push(chunk); this.len += chunk.length;
-      if (active) this.lastActive = this.t;
-      if (this.t - this.lastActive > 0.6 || this.len > 45 * this.sr) this.finish();
-    }
-    return r;
-  }
-  finish() {
-    if (!this.seg) return;
-    const out = new Float32Array(this.len); let o = 0;
-    for (const c of this.seg) { out.set(c, o); o += c.length; }
-    this.seg = null; this.pre = []; this.len = 0;
-    this.onState(false);
-    this.onSegment(out);
-  }
-}
+    </section>
 
-return { SR, crc16, rsRecover, parseFrame, prefixDecode, validateUrl, resample, bandpass, agc, crossings,
-  spectrumDemod, afskDemod, detectMode, decodeBuffer, decodeToUrl, Segmenter, biquad, lp2 };
-})();
-</script>
+    <!-- ENCODE tab -->
+    <section id="panel-encode" class="panel panel-encode" role="tabpanel" aria-labelledby="tab-encode" hidden>
+      <form id="enc-form" class="form" action="#" autocomplete="off">
 
-<script id="app">
-(function () {
-  const $ = id => document.getElementById(id);
-  const border = $('border'), statusEl = $('status'), result = $('result'), logEl = $('log'), meter = $('meter').firstElementChild;
-  let ctx = null, stream = null, node = null, seg = null, listening = false;
+        <div class="field">
+          <label for="enc-type" class="label">TYPE</label>
+          <select id="enc-type" class="select">
+            <option value="url" selected>URL</option>
+            <option value="text">TEXT</option>
+            <option value="wifi">WIFI</option>
+            <option value="vcard">VCARD</option>
+          </select>
+        </div>
 
-  function log(s) { logEl.textContent += s + '\n'; logEl.scrollTop = logEl.scrollHeight; }
-  function status(s) { statusEl.textContent = s; }
+        <div class="field">
+          <label for="enc-text" class="label">MESSAGE</label>
+          <textarea id="enc-text" class="textarea" rows="4" spellcheck="false" placeholder="https://example.com/"></textarea>
+          <p id="enc-count" class="counter" aria-live="polite">0 / 1024 BYTES</p>
+        </div>
 
-  function trusted() { try { return JSON.parse(localStorage.getItem('bs_trusted') || '[]'); } catch (e) { return []; } }
-  function trust(d) { const t = trusted(); if (t.indexOf(d) < 0) { t.push(d); try { localStorage.setItem('bs_trusted', JSON.stringify(t)); } catch (e) {} } }
+        <div class="field">
+          <label for="enc-mode" class="label">MODE</label>
+          <select id="enc-mode" class="select">
+            <option value="rom" selected>SPECTRUM ROM</option>
+            <option value="turbo">TURBO</option>
+            <option value="hyper">HYPER</option>
+            <option value="afsk">AFSK</option>
+            <option value="ultrasonic">ULTRASONIC</option>
+          </select>
+        </div>
 
-  function openUrl(url) {
-    let host;
-    try { BS.validateUrl(url); host = new URL(url).hostname; } catch (e) { status('Refusing to open: ' + e.message); return false; }
-    if (trusted().indexOf(host) < 0) {
-      if (!window.confirm('Open this link?\n\n' + url + '\n\n(OK trusts ' + host + ' for next time)')) { status('Not opened.'); return false; }
-      trust(host);
-    }
-    const w = window.open(url, '_blank', 'noopener');
-    status(w ? 'Opened ' + host : 'Popup blocked - click the link above.');
-    return !!w;
-  }
+        <div class="btn-row">
+          <button id="enc-play" class="btn btn-primary" type="button">PLAY</button>
+          <button id="enc-wav" class="btn" type="button">DOWNLOAD WAV</button>
+        </div>
 
-  function showUrl(url, auto) {
-    result.style.display = 'block';
-    result.textContent = 'Decoded: ';
-    const a = document.createElement('a');
-    a.textContent = url; a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer';
-    a.addEventListener('click', e => { e.preventDefault(); openUrl(url); });
-    result.appendChild(a);
-    if (auto) openUrl(url);
-  }
+        <figure class="qr-wrap">
+          <canvas id="qr" class="qr" width="264" height="264" aria-label="QR code of the message"></canvas>
+          <figcaption class="caption">QR OF MESSAGE (URL ONLY)</figcaption>
+        </figure>
 
-  function handle(samples, sr, auto) {
-    status('Decoding...');
-    setTimeout(() => {
-      try {
-        const r = BS.decodeToUrl(samples, sr, log);
-        if (r) { log('OK via ' + r.kind + ' mode ' + r.mode); showUrl(r.url, auto); if (!auto) status('Decoded.'); }
-        else status(listening ? 'No valid frame in that burst. Listening...' : 'No valid frame found.');
-      } catch (e) { log('error: ' + e.message); status('Decode error: ' + e.message); }
-    }, 10);
-  }
+      </form>
+    </section>
 
-  async function start() {
-    if (listening) return stop();
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
-    } catch (e) { status('Microphone unavailable: ' + e.message); return; }
-    const AC = window.AudioContext || window.webkitAudioContext;
-    ctx = new AC();
-    const sr = ctx.sampleRate;
-    log('audio context rate ' + sr + (sr !== BS.SR ? ' (will resample to ' + BS.SR + ')' : ''));
-    seg = new BS.Segmenter(sr, s => handle(s, sr, true), on => {
-      border.classList.toggle('loading', on); if (on) status('Receiving...');
-    });
-    const feed = c => { const r = seg.push(c); meter.style.width = Math.min(100, r * 300) + '%'; };
-    const src = ctx.createMediaStreamSource(stream);
-    let ok = false;
-    if (ctx.audioWorklet && window.Blob) {
-      try {
-        const code = 'class P extends AudioWorkletProcessor{constructor(){super();this.b=new Float32Array(2048);this.n=0;}' +
-          'process(i){const c=i[0]&&i[0][0];if(c){for(let k=0;k<c.length;k++){this.b[this.n++]=c[k];' +
-          'if(this.n===2048){this.port.postMessage(this.b.slice(0));this.n=0;}}}return true;}}registerProcessor("bs-cap",P);';
-        const url = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
-        await ctx.audioWorklet.addModule(url);
-        node = new AudioWorkletNode(ctx, 'bs-cap');
-        node.port.onmessage = e => feed(e.data);
-        src.connect(node); node.connect(ctx.destination); // process needs a path to destination; node outputs silence
-        ok = true;
-      } catch (e) { log('AudioWorklet failed (' + e.message + '), using ScriptProcessor'); }
-    }
-    if (!ok) {
-      node = ctx.createScriptProcessor(2048, 1, 1);
-      node.onaudioprocess = e => feed(new Float32Array(e.inputBuffer.getChannelData(0)));
-      src.connect(node); node.connect(ctx.destination);
-    }
-    listening = true;
-    $('start').textContent = 'Stop listening';
-    status('Listening...');
-  }
+  </main>
 
-  function stop() {
-    listening = false;
-    if (seg) seg.finish();
-    if (node) { try { node.disconnect(); } catch (e) {} node = null; }
-    if (stream) stream.getTracks().forEach(t => t.stop());
-    if (ctx) ctx.close();
-    ctx = stream = null;
-    border.classList.remove('loading'); meter.style.width = '0';
-    $('start').textContent = 'Start listening';
-    status('Stopped.');
-  }
+  <footer class="app-footer">
+    <p>NO TRACKING. ALL DECODING HAPPENS IN THIS TAB.</p>
+  </footer>
 
-  $('start').addEventListener('click', start);
-  $('wav').addEventListener('change', async e => {
-    const f = e.target.files[0]; if (!f) return;
-    try {
-      status('Reading ' + f.name + '...'); border.classList.add('loading');
-      const buf = await f.arrayBuffer();
-      const AC = window.AudioContext || window.webkitAudioContext;
-      const c = new AC();
-      const ab = await c.decodeAudioData(buf);
-      c.close();
-      log('file: ' + ab.sampleRate + ' Hz, ' + ab.duration.toFixed(1) + ' s');
-      handle(new Float32Array(ab.getChannelData(0)), ab.sampleRate, false);
-    } catch (err) { status('Could not read file: ' + err.message); }
-    border.classList.remove('loading');
-    e.target.value = '';
-  });
-})();
-</script>
+</div>
+
+<script src="core.js"></script>
+<script src="qr.js"></script>
+<script src="app.js"></script>
 </body>
 </html>
