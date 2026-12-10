@@ -37,3 +37,13 @@
 
 ## Non-goals
 No change to modem timing, FEC inside a block, or the acoustic receiver's chirp logic.
+
+## Auto length adaptation (v3 header change, not yet released)
+Block core becomes:
+`MAGIC b"BS" | VERMODE | TYPE | MSGID | IDX | CNT | REPEATS(1) | TOTLEN(2 BE) | MSGCRC(2 BE) | LEN(1) | DATA(LEN) | CRC16(2 BE)`
+- REPEATS = number of passes the sender will play (1..8).
+- Sender: `repeats = clamp(floor(60 s / pass_airtime), 3, 8)` unless `--repeats`/REPEATS UI overrides. pass_airtime = sum over blocks of block airtime + inter-block gaps.
+- airtime(mode, nbytes) = length in seconds of `modulate` for a frame of that size in that mode (memoised; exact, no formula).
+- Listener budget (per message, from its first valid block): `budget = max(30 s, 1.3 × REPEATS × pass_airtime + 5 s)`, where REPEATS and pass_airtime come from the header. The manual budget setting is ignored when this is larger; it becomes a floor only if the user sets a larger value.
+- Encode tab shows live: bytes, blocks, passes, estimated seconds per pass and total, for the selected mode. Updates as text or mode changes.
+- CLI `encode` and `listen` keep their flags; no extra output.
