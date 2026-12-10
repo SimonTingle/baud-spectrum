@@ -85,6 +85,7 @@
     encText: $('enc-text'),
     encMode: $('enc-mode'),
     encRepeats: $('enc-repeats'),
+    encEstimate: $('enc-estimate'),
     budget: $('budget-select'),
     progress: $('progress'),
     encCount: $('enc-count'),
@@ -700,14 +701,33 @@
     if (showQr) {
       try { QR.draw(ui.qr, text); } catch (e) { ui.qrWrap.hidden = true; }
     }
+    refreshEstimate();
+  }
+
+  // Payload, mode and passes for the current form. REPEATS 'auto' = clamp(floor(60 s / pass_airtime), 3, 8).
+  function encodePlan() {
+    var payload = BS.encodePayload(ui.encType.value, encodeText());
+    var mode = ui.encMode.value, sel = ui.encRepeats.value;
+    var repeats = sel === 'auto' ? BS.autoRepeats(payload.length, mode, ENC_SR) : Number(sel);
+    return { payload: payload, mode: mode, repeats: repeats };
+  }
+
+  // Live line under the REPEATS select: payload bytes, blocks, passes, seconds per pass and in total.
+  function refreshEstimate() {
+    var plan = null;
+    try { plan = encodePlan(); } catch (e) { plan = null; }
+    if (!plan || plan.payload.length < 1) { ui.encEstimate.textContent = ''; return; }
+    var n = plan.payload.length, r = plan.repeats;
+    var pass = BS.passAirtime(n, plan.mode, ENC_SR), total = r * pass + 0.5 * (r - 1); // 0.5 s between passes
+    ui.encEstimate.textContent = n + ' BYTES \u00b7 ' + Math.ceil(n / 32) + ' BLOCKS \u00b7 ' + r + ' PASSES \u00b7 ' +
+      pass.toFixed(1) + ' S PER PASS \u00b7 ' + total.toFixed(1) + ' S TOTAL';
   }
 
   // One burst per 32-byte block, the whole message repeated REPEATS times with a fresh random MSGID.
   function encodeSamples() {
-    var type = ui.encType.value;
-    var payload = BS.encodePayload(type, encodeText());
-    var blocks = BS.buildBlocks(payload, type, ui.encMode.value, Math.floor(Math.random() * 256), ENC_SR);
-    return BS.buildPasses(blocks, Number(ui.encRepeats.value) || 5, ENC_SR);
+    var plan = encodePlan();
+    var blocks = BS.buildBlocks(plan.payload, ui.encType.value, plan.mode, Math.floor(Math.random() * 256), ENC_SR, plan.repeats);
+    return BS.buildPasses(blocks, plan.repeats, ENC_SR);
   }
 
   function encodeError(err) {
@@ -793,6 +813,8 @@
     ui.encForm.addEventListener('submit', function (e) { e.preventDefault(); });
     ui.encType.addEventListener('change', refreshEncode);
     ui.encText.addEventListener('input', refreshEncode);
+    ui.encMode.addEventListener('change', refreshEstimate);
+    ui.encRepeats.addEventListener('change', refreshEstimate);
 
     // Playback uses an <audio> element with a WAV blob rather than Web Audio: it starts
     // reliably on the first tap (no suspended/interrupted AudioContext to resume), plays even

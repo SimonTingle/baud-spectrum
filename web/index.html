@@ -296,11 +296,13 @@
         <div class="field">
           <label for="enc-repeats" class="label">REPEATS</label>
           <select id="enc-repeats" class="select">
+            <option value="auto" selected>AUTO</option>
             <option value="1">1 PASS</option>
             <option value="3">3 PASSES</option>
-            <option value="5" selected>5 PASSES</option>
+            <option value="5">5 PASSES</option>
             <option value="8">8 PASSES</option>
           </select>
+          <p id="enc-estimate" class="counter" aria-live="polite"></p>
         </div>
 
         <div class="btn-row">

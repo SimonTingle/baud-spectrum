@@ -1160,7 +1160,7 @@ function toWav(x, sr) {
 }
 
 /* ---------- Multi-pass blocks (protocol v3, docs/FILL_IN_SPEC.md) ---------- */
-const BLOCK_DATA = 32, BLOCK_MAX_CNT = 32, BLOCK_VER = 3, BLOCK_HDR = 12;
+const BLOCK_DATA = 32, BLOCK_MAX_CNT = 32, BLOCK_VER = 3, BLOCK_HDR = 13, BLOCK_MAX_REPEATS = 8;
 const blockLen = (idx, cnt, totlen) => idx === cnt - 1 ? totlen - BLOCK_DATA * (cnt - 1) : BLOCK_DATA;
 
 function modulateFrame(frame, mode, sr) {
@@ -1173,8 +1173,39 @@ function modulateFrame(frame, mode, sr) {
   return out;
 }
 
-/** RS-protected v3 frame bytes, one per 32-byte block (the modem input). */
-function blockFrames(payloadBytes, ptype, modeName, msgid) {
+// airtime(mode, nbytes): seconds of modulateFrame output for one frame of nbytes, memoised per (mode, nbytes, sr).
+// Acoustic lengths depend only on nbytes. Cable (spectrum/FSK) lengths also depend on content, so the probe is a
+// fixed pseudo-random frame of that size, which gives a typical value (an all-zero frame is about 10% short).
+const AIRTIME_MEMO = new Map();
+function frameAirtime(mode, nbytes, sr) {
+  const key = mode + ':' + nbytes + ':' + sr;
+  let s = AIRTIME_MEMO.get(key);
+  if (s === undefined) {
+    const probe = new Uint8Array(nbytes);
+    let x = 0x2545F491;
+    for (let i = 0; i < nbytes; i++) { x = (Math.imul(x, 1664525) + 1013904223) >>> 0; probe[i] = x >>> 24; }
+    s = modulateFrame(probe, mode, sr).length / sr;
+    AIRTIME_MEMO.set(key, s);
+  }
+  return s;
+}
+
+/** Seconds for one pass (every block once, inter-block gaps included) of a message with totlen payload bytes. */
+function passAirtime(totlen, modeName, sr) {
+  sr = sr || 44100;
+  const mode = resolveMode(modeName), cnt = Math.ceil(totlen / BLOCK_DATA);
+  let s = 0;
+  for (let idx = 0; idx < cnt; idx++) s += frameAirtime(mode, rsProtect(new Uint8Array(BLOCK_HDR + blockLen(idx, cnt, totlen) + 2)).length, sr);
+  return s;
+}
+
+/** Automatic REPEATS: clamp(floor(60 s / pass_airtime), 3, 8). */
+function autoRepeats(totlen, modeName, sr) {
+  return Math.min(BLOCK_MAX_REPEATS, Math.max(3, Math.floor(60 / passAirtime(totlen, modeName, sr))));
+}
+
+/** RS-protected v3 frame bytes, one per 32-byte block (the modem input). repeats = REPEATS header field (1..8). */
+function blockFrames(payloadBytes, ptype, modeName, msgid, repeats) {
   const t = typeId(ptype), mode = resolveMode(modeName);
   if (!(t in TYPE_NAMES)) throw new Error('unknown payload type');
   if (mode > 9) throw new Error('unknown mode');
@@ -1182,10 +1213,12 @@ function blockFrames(payloadBytes, ptype, modeName, msgid) {
   if (p.length < 1 || p.length > maxPayload(t)) throw new Error('payload length out of range: ' + p.length);
   if (msgid === undefined) msgid = Math.floor(Math.random() * 256);
   if (!Number.isInteger(msgid) || msgid < 0 || msgid > 255) throw new Error('msgid must be 0..255');
+  if (repeats === undefined) repeats = 5;
+  if (!Number.isInteger(repeats) || repeats < 1 || repeats > BLOCK_MAX_REPEATS) throw new Error('repeats must be 1..8');
   const cnt = Math.ceil(p.length / BLOCK_DATA), msgcrc = crc16(p), out = [];
   for (let idx = 0; idx < cnt; idx++) {
     const data = p.subarray(idx * BLOCK_DATA, Math.min(p.length, (idx + 1) * BLOCK_DATA));
-    const hdr = Uint8Array.of(0x42, 0x53, (BLOCK_VER << 4) | mode, t, msgid, idx, cnt,
+    const hdr = Uint8Array.of(0x42, 0x53, (BLOCK_VER << 4) | mode, t, msgid, idx, cnt, repeats,
       p.length >> 8, p.length & 255, msgcrc >> 8, msgcrc & 255, data.length);
     const body = concatBytes([hdr.subarray(2), data]);
     const crc = crc16(body);
@@ -1194,11 +1227,13 @@ function blockFrames(payloadBytes, ptype, modeName, msgid) {
   return out;
 }
 
-/** One burst per block (Float32Array each); msgid random 0-255 when omitted. */
-function buildBlocks(payloadBytes, ptype, modeName, msgid, sr) {
+/** One burst per block (Float32Array each); msgid random 0-255 when omitted.
+ *  repeats (REPEATS, the passes the caller will play) defaults to autoRepeats(). */
+function buildBlocks(payloadBytes, ptype, modeName, msgid, sr, repeats) {
   sr = sr || 44100;
   const mode = resolveMode(modeName);
-  return blockFrames(payloadBytes, ptype, mode, msgid).map(f => modulateFrame(f, mode, sr));
+  if (repeats === undefined) repeats = autoRepeats(payloadBytes.length, mode, sr);
+  return blockFrames(payloadBytes, ptype, mode, msgid, repeats).map(f => modulateFrame(f, mode, sr));
 }
 
 /** Concatenates blocks into `repeats` passes with 0.5 s of silence between passes. */
@@ -1221,14 +1256,15 @@ function parseBlock(data) {
   if (core[0] !== 0x42 || core[1] !== 0x53 || core[2] >> 4 !== BLOCK_VER) return null;
   const mode = core[2] & 15, ptype = core[3];
   if (mode > 9 || !(ptype in TYPE_NAMES)) return null;
-  const msgid = core[4], idx = core[5], cnt = core[6];
-  const totlen = (core[7] << 8) | core[8], msgcrc = (core[9] << 8) | core[10], len = core[11];
+  const msgid = core[4], idx = core[5], cnt = core[6], repeats = core[7];
+  const totlen = (core[8] << 8) | core[9], msgcrc = (core[10] << 8) | core[11], len = core[12];
   if (cnt < 1 || cnt > BLOCK_MAX_CNT || idx >= cnt) return null;
+  if (repeats < 1 || repeats > BLOCK_MAX_REPEATS) return null;
   if (totlen < 1 || totlen > maxPayload(ptype) || Math.ceil(totlen / BLOCK_DATA) !== cnt) return null;
   if (len !== blockLen(idx, cnt, totlen) || core.length !== BLOCK_HDR + len + 2) return null;
   const crc = (core[core.length - 2] << 8) | core[core.length - 1];
   if (crc16(core.subarray(2, core.length - 2)) !== crc) return null;
-  return { mode, ptype, msgid, idx, cnt, totlen, msgcrc, data: core.slice(BLOCK_HDR, BLOCK_HDR + len) };
+  return { mode, ptype, msgid, idx, cnt, repeats, totlen, msgcrc, data: core.slice(BLOCK_HDR, BLOCK_HDR + len) };
 }
 
 // Displays bytes as UTF-8 without replacement: each byte of an invalid run becomes '_'.
@@ -1254,21 +1290,26 @@ function utf8Display(b) {
  *  {kind:'progress', type, ptype, msgid, pass, have, total, text, final} after each new block and on timeout.
  *  A key with no new block for `budget` seconds is abandoned (final progress, then dropped). */
 class Assembler {
+  // opts.budget: manual BUDGET in s (a floor). opts.sr: sample rate for the pass airtime in the budget.
   constructor(opts) {
     opts = opts || {};
     this.budget = opts.budget || 60;
+    this.sr = opts.sr || 44100;
     this.now = opts.now || (() => Date.now() / 1000);
     this.pending = new Map(); // key -> entry
-    this.done = new Map();    // key -> last seen, for completed messages (repeat passes are not re-emitted)
+    this.done = new Map();    // key -> {t: last seen, b: budget}, for completed messages (repeat passes are not re-emitted)
   }
   feed(b) {
     const now = this.now(), events = [];
     const key = b.msgid + ':' + b.ptype + ':' + b.msgcrc;
-    if (this.done.has(key)) { this.done.set(key, now); return events; }
+    if (this.done.has(key)) { this.done.get(key).t = now; return events; }
     let e = this.pending.get(key);
     if (!e) {
+      // Per-message budget from the header: max(30, 1.3 x REPEATS x pass_airtime + 5), never below the manual setting.
+      const air = passAirtime(b.totlen, b.mode, this.sr);
+      const budget = Math.max(30, 1.3 * b.repeats * air + 5, this.budget);
       e = { key, ptype: b.ptype, msgid: b.msgid, cnt: b.cnt, totlen: b.totlen, msgcrc: b.msgcrc, mode: b.mode,
-        blocks: new Map(), counts: new Array(b.cnt).fill(0), last: now };
+        repeats: b.repeats, budget, blocks: new Map(), counts: new Array(b.cnt).fill(0), last: now };
       this.pending.set(key, e);
     }
     if (e.cnt !== b.cnt || e.totlen !== b.totlen) return events;
@@ -1280,7 +1321,7 @@ class Assembler {
       const payload = concatBytes(Array.from({ length: e.cnt }, (_, i) => e.blocks.get(i)));
       if (crc16(payload) === e.msgcrc) {
         this.pending.delete(key);
-        this.done.set(key, now);
+        this.done.set(key, { t: now, b: e.budget });
         events.push({ kind: 'message', key, type: TYPE_NAMES[e.ptype], ptype: e.ptype, msgid: e.msgid, modeName: MODE_NAMES[e.mode],
           pass: Math.max(...e.counts), payload });
         return events;
@@ -1293,9 +1334,9 @@ class Assembler {
     if (now === undefined) now = this.now();
     const events = [];
     for (const [key, e] of this.pending) {
-      if (now - e.last >= this.budget) { this.pending.delete(key); events.push(this._progress(e, true)); }
+      if (now - e.last >= e.budget) { this.pending.delete(key); events.push(this._progress(e, true)); }
     }
-    for (const [key, t] of this.done) if (now - t >= this.budget) this.done.delete(key);
+    for (const [key, d] of this.done) if (now - d.t >= d.b) this.done.delete(key);
     return events;
   }
   _progress(e, final) {
@@ -1316,7 +1357,7 @@ class StreamDecoder {
   constructor(sr, onMessage, onState, opts) {
     this.sr = sr; this.onMessage = onMessage || function () {}; this.onState = onState || function () {};
     this.opts = opts || {}; this.onEvent = this.opts.onEvent || function () {};
-    this.asm = new Assembler({ budget: this.opts.budget, now: () => this.t });
+    this.asm = new Assembler({ budget: this.opts.budget, sr: this.sr, now: () => this.t });
     this.reset();
   }
   setBudget(s) { this.asm.budget = s; }
@@ -1404,7 +1445,7 @@ class StreamDecoder {
 
 return { crc16, rsProtect, rsRecover, buildFrame, parseFrame, prefixEncode, prefixDecode, validateUrl,
   encodePayload, decodeMessage, decodeBuffer, encodeMessage, toWav, StreamDecoder,
-  buildBlocks, blockFrames, buildPasses, parseBlock, Assembler, blockLen, utf8Display,
+  buildBlocks, blockFrames, buildPasses, parseBlock, Assembler, blockLen, utf8Display, frameAirtime, passAirtime, autoRepeats,
   acModulate, AcousticRx, rsDecodeChunk, spectrumModulate, spectrumDemod, fskModulate, bandpass, agc, lp2, crossings, detectMode, pyRound,
   MODES, MODE_NAMES, TYPES };
 });

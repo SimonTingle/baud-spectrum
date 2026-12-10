@@ -162,10 +162,36 @@ async function encodeSmoke(browser, origin) {
   await page.goto(origin + '/', { waitUntil: 'load' });
   await skipBoot(page);
   await page.click('#tab-encode');
-  check(await page.inputValue('#enc-repeats') === '5', 'encode: REPEATS defaults to 5');
-  check(JSON.stringify(await page.$$eval('#enc-repeats option', (o) => o.map((x) => x.value))) === '["1","3","5","8"]',
-    'encode: REPEATS offers 1, 3, 5, 8');
+  check(await page.inputValue('#enc-repeats') === 'auto', 'encode: REPEATS defaults to AUTO');
+  check(JSON.stringify(await page.$$eval('#enc-repeats option', (o) => o.map((x) => x.value))) === '["auto","1","3","5","8"]',
+    'encode: REPEATS offers AUTO, 1, 3, 5, 8');
+
+  // Estimate line: short URL -> AUTO 8 passes; 260-char balanced text -> AUTO 3 passes (9 blocks).
+  const estimate = () => page.textContent('#enc-estimate');
+  await page.fill('#enc-text', 'https://www.example.com/hi');
+  await page.waitForFunction(() => /8 PASSES/.test(document.getElementById('enc-estimate').textContent));
+  const urlLine = await estimate();
+  check(/^\d+ BYTES · 1 BLOCKS · 8 PASSES · [\d.]+ S PER PASS · [\d.]+ S TOTAL$/.test(urlLine),
+    `encode: estimate line for a short URL "${urlLine}"`);
+  await page.fill('#enc-text', '');
+  check(await estimate() === '', 'encode: estimate line is empty without a message');
+
   await page.selectOption('#enc-type', 'text');
+  await page.selectOption('#enc-mode', 'acoustic_balanced');
+  await page.fill('#enc-text', 'The quick brown fox jumps over the lazy dog. '.repeat(6).slice(0, 260));
+  await page.waitForFunction(() => /3 PASSES/.test(document.getElementById('enc-estimate').textContent));
+  const balLine = await estimate();
+  check(/^260 BYTES · 9 BLOCKS · 3 PASSES · [\d.]+ S PER PASS · [\d.]+ S TOTAL$/.test(balLine),
+    `encode: estimate line for 260 chars, balanced, AUTO "${balLine}"`);
+  await page.selectOption('#enc-repeats', '8');
+  await page.waitForFunction(() => /8 PASSES/.test(document.getElementById('enc-estimate').textContent));
+  check(/ 8 PASSES /.test(await estimate()), 'encode: estimate follows the REPEATS select');
+  await page.selectOption('#enc-repeats', 'auto');
+  await page.selectOption('#enc-mode', 'rom');
+  await page.waitForFunction(() => !/3 PASSES/.test(document.getElementById('enc-estimate').textContent));
+  check(/ 5 PASSES /.test(await estimate()), 'encode: estimate follows the MODE select (rom, AUTO 5 passes)');
+  await page.selectOption('#enc-mode', 'acoustic_balanced');
+  await page.fill('#enc-text', 'hello tape');
   await page.fill('#enc-text', 'hello tape');
   await page.waitForFunction(() => document.getElementById('enc-count').textContent.startsWith('10 /'));
 
@@ -252,7 +278,7 @@ async function recordCase(browser, origin, wavFile) {
 // Protocol v3: a 2-block ASCII message (50+ bytes, 32-byte blocks) sent as 2 passes over the fake mic.
 const BLOCK_TEXT = 'Multi-pass fill-in: two blocks of ASCII text, 2 passes.';
 function generateBlockWav(dir) {
-  const samples = BS.buildPasses(BS.buildBlocks(BS.encodePayload('text', BLOCK_TEXT), 'text', 'turbo', 99, SR), 2, SR);
+  const samples = BS.buildPasses(BS.buildBlocks(BS.encodePayload('text', BLOCK_TEXT), 'text', 'turbo', 99, SR, 2), 2, SR);
   const padded = new Float32Array(samples.length + 2 * SR);
   padded.set(samples, SR);
   const file = path.join(dir, 'blocks.wav');
