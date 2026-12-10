@@ -162,6 +162,9 @@ async function encodeSmoke(browser, origin) {
   await page.goto(origin + '/', { waitUntil: 'load' });
   await skipBoot(page);
   await page.click('#tab-encode');
+  check(await page.inputValue('#enc-repeats') === '5', 'encode: REPEATS defaults to 5');
+  check(JSON.stringify(await page.$$eval('#enc-repeats option', (o) => o.map((x) => x.value))) === '["1","3","5","8"]',
+    'encode: REPEATS offers 1, 3, 5, 8');
   await page.selectOption('#enc-type', 'text');
   await page.fill('#enc-text', 'hello tape');
   await page.waitForFunction(() => document.getElementById('enc-count').textContent.startsWith('10 /'));
@@ -246,6 +249,60 @@ async function recordCase(browser, origin, wavFile) {
   await context.close();
 }
 
+// Protocol v3: a 2-block ASCII message (50+ bytes, 32-byte blocks) sent as 2 passes over the fake mic.
+const BLOCK_TEXT = 'Multi-pass fill-in: two blocks of ASCII text, 2 passes.';
+function generateBlockWav(dir) {
+  const samples = BS.buildPasses(BS.buildBlocks(BS.encodePayload('text', BLOCK_TEXT), 'text', 'turbo', 99, SR), 2, SR);
+  const padded = new Float32Array(samples.length + 2 * SR);
+  padded.set(samples, SR);
+  const file = path.join(dir, 'blocks.wav');
+  fs.writeFileSync(file, BS.toWav(padded, SR));
+  return file;
+}
+
+async function blockCase(browser, origin, wavFile) {
+  console.log('multi-pass blocks');
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1 });
+  await context.grantPermissions(['microphone'], { origin });
+  const errors = [];
+  await instrument(context, origin, errors);
+  const page = await context.newPage();
+  attachErrorCollectors(page, errors);
+  await page.goto(origin + '/', { waitUntil: 'load' });
+  await skipBoot(page);
+
+  check(await page.$('#progress') !== null, 'blocks: #progress element exists under the log header');
+  check(await page.inputValue('#budget-select') === '60', 'settings: BUDGET defaults to 60 s');
+  await page.click('#tab-settings');
+  await page.selectOption('#budget-select', '120');
+  check(await page.evaluate(() => localStorage.getItem('baud.budget')) === '120', 'settings: BUDGET stored as baud.budget');
+  await page.selectOption('#budget-select', '60');
+  await page.click('#tab-listen');
+
+  // Record every text the progress line shows while the message is received.
+  await page.evaluate(() => {
+    window.__progress = [];
+    new MutationObserver(() => window.__progress.push(document.getElementById('progress').textContent))
+      .observe(document.getElementById('progress'), { childList: true, characterData: true, subtree: true });
+  });
+
+  await page.click('#listen-btn');
+  await page.waitForFunction(() => document.getElementById('status').textContent === 'LISTENING', null, { timeout: 10000 });
+  await page.waitForFunction(() => document.getElementById('log').textContent.includes('COMPLETE (CRC ok)'),
+    null, { timeout: 30000 }).catch(() => {});
+  const logText = await page.textContent('#log');
+  check(logText.includes('COMPLETE (CRC ok)') && logText.includes(BLOCK_TEXT), 'blocks: #log shows COMPLETE (CRC ok) and the text');
+  const seen = await page.evaluate(() => window.__progress);
+  check(seen.some((t) => /^pass \d+ \u00b7 \d+\/\d+ bytes \u00b7 /.test(t)), 'blocks: progress line showed "pass k · x/y bytes · text"');
+  const cnt = await page.textContent('#log');
+  check(cnt.split(BLOCK_TEXT).length - 1 === 1, 'blocks: message logged once across repeat passes');
+
+  const v = await cspViolations(page);
+  check(v.length === 0, `blocks: no CSP violations${v.length ? ' -> ' + v.join(' | ') : ''}`);
+  check(errors.length === 0, `blocks: no page errors${errors.length ? ' -> ' + errors.join(' | ') : ''}`);
+  await context.close();
+}
+
 async function main() {
   const server = await serve();
   const origin = `http://127.0.0.1:${server.address().port}`;
@@ -270,6 +327,13 @@ async function main() {
       try { await decodeCase(browser, origin, c, wavs[c.key || c.type], i === 1); }
       finally { await browser.close(); }
     }
+    const blocksWav = generateBlockWav(tmp);
+    const blocksBrowser = await chromium.launch({
+      headless: true,
+      args: [...launchArgs, `--use-file-for-fake-audio-capture=${blocksWav}`]
+    });
+    try { await blockCase(blocksBrowser, origin, blocksWav); }
+    finally { await blocksBrowser.close(); }
     const recBrowser = await chromium.launch({
       headless: true,
       args: [...launchArgs, `--use-file-for-fake-audio-capture=${wavs.text}`]

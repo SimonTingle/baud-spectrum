@@ -21,7 +21,8 @@
   var REC_SECONDS = 20;
   var LOG_MAX = 100;
   var BAND_TOP_HZ = 22000;
-  var KEY = { log: 'bs_log', visual: 'bs_visual', trusted: 'bs_trusted' };
+  var KEY = { log: 'bs_log', visual: 'bs_visual', trusted: 'bs_trusted', budget: 'baud.budget' };
+  var BUDGETS = [30, 60, 120], BUDGET_DEFAULT = 60;
   var COLOR = { bars: '#ffff00', scope: '#00ffff', marker: '#ff00ff' };
   var WORKLET_SRC = "registerProcessor('bs-capture', class extends AudioWorkletProcessor {" +
     " process(inputs) { var ch = inputs[0] && inputs[0][0];" +
@@ -83,6 +84,9 @@
     encType: $('enc-type'),
     encText: $('enc-text'),
     encMode: $('enc-mode'),
+    encRepeats: $('enc-repeats'),
+    budget: $('budget-select'),
+    progress: $('progress'),
     encCount: $('enc-count'),
     encPlay: $('enc-play'),
     encWav: $('enc-wav'),
@@ -114,6 +118,7 @@
     // The encode panel ships with [hidden]; [hidden] beats the body[data-tab] CSS, so toggle it here.
     $('panel-listen').hidden = name !== 'listen';
     $('panel-encode').hidden = name !== 'encode';
+    $('panel-settings').hidden = name !== 'settings';
   }
 
   function setVisual(v) {
@@ -374,7 +379,8 @@
       mute.connect(ctx.destination);
       var decoder = new BS.StreamDecoder(ctx.sampleRate,
         function (msg, res) { acceptMessage(msg, res); },
-        function (active) { if (active) lastSignalAt = performance.now(); });
+        function (active) { if (active) lastSignalAt = performance.now(); },
+        { budget: budgetSetting(), onEvent: onBlockEvent });
       rec = { buf: new Float32Array(Math.round(ctx.sampleRate * REC_SECONDS)), pos: 0, filled: 0, sr: ctx.sampleRate };
       var sink = await makeSink(ctx, function (chunk) { recPush(chunk); decoder.feed(chunk); });
       source.connect(analyser);
@@ -407,6 +413,7 @@
     audio = null;
     rec = null;
     cancelAnimationFrame(a.raf);
+    a.decoder.flush(); // partial multi-pass messages are abandoned and logged as INCOMPLETE
     a.stream.getTracks().forEach(function (t) { t.stop(); });
     if (a.sink.port) a.sink.port.onmessage = null;
     a.ctx.close().catch(function () {});
@@ -414,6 +421,7 @@
     clearVisuals();
     lastMode = null;
     ui.modeLabel.textContent = 'NO SIGNAL';
+    ui.progress.hidden = true;
     setStatus('READY');
   }
 
@@ -432,10 +440,10 @@
 
   // raw: a decoded message, or a BS.decodeBuffer result (ptype/payload/modeName).
   // info: the decodeBuffer result handed to StreamDecoder's callback as its second argument.
-  function acceptMessage(raw, info) {
+  function acceptMessage(raw, info, meta) {
     var msg = toMessage(raw);
     if (!msg) return false;
-    addLog(msg.type, msg.text);
+    addLog(msg.type, msg.text, meta);
     lastMessageAt = performance.now();
     var src = info || raw;
     lastMode = src && src.modeName ? String(src.modeName).toUpperCase() : null;
@@ -443,6 +451,63 @@
     beep();
     if (navigator.vibrate) navigator.vibrate(200);
     return true;
+  }
+
+  // ---------- Multi-pass blocks (protocol v3) ----------
+
+  function budgetSetting() {
+    var b = Number(load(KEY.budget, BUDGET_DEFAULT));
+    return BUDGETS.indexOf(b) < 0 ? BUDGET_DEFAULT : b;
+  }
+
+  // Live entries for messages still being received, keyed by the assembler key.
+  var live = {};
+
+  function progressLine(ev) {
+    return 'pass ' + ev.pass + ' \u00b7 ' + ev.have + '/' + ev.total + ' bytes \u00b7 ' + ev.text;
+  }
+
+  function showProgress(ev) {
+    if (ev.final) { // abandoned: keep the partial text in the log, marked INCOMPLETE
+      removeLive(ev.key);
+      addLog(ev.type, ev.text, { status: 'incomplete', pass: ev.pass, have: ev.have, total: ev.total });
+      ui.progress.textContent = 'INCOMPLETE \u00b7 ' + progressLine(ev);
+      ui.progress.hidden = false;
+      return;
+    }
+    var entry = live[ev.key];
+    if (!entry) {
+      var li = el('li', { class: 'log-item', 'data-status': 'live' });
+      li.dataset.type = ev.type;
+      var meta = el('div', { class: 'log-meta' });
+      meta.appendChild(el('span', { class: 'tag' }, TYPE_LABEL[ev.type] || ''));
+      meta.appendChild(el('span', { class: 'log-status' }, 'RECEIVING'));
+      li.appendChild(meta);
+      var body = el('p', { class: 'log-body' }, '');
+      li.appendChild(body);
+      entry = live[ev.key] = { li: li, body: body };
+      ui.log.insertBefore(li, ui.log.firstChild);
+      ui.logEmpty.hidden = true;
+    }
+    entry.body.textContent = progressLine(ev);
+    ui.progress.textContent = progressLine(ev);
+    ui.progress.hidden = false;
+  }
+
+  function removeLive(key) {
+    if (live[key]) { live[key].li.remove(); delete live[key]; }
+  }
+
+  function onBlockEvent(ev) {
+    if (ev.kind === 'progress') { showProgress(ev); return; }
+    if (ev.kind !== 'message') return;
+    removeLive(ev.key);
+    var line = 'COMPLETE (CRC ok) \u00b7 pass ' + ev.pass;
+    ui.progress.textContent = line;
+    ui.progress.hidden = false;
+    if (!acceptMessage({ ptype: ev.ptype, payload: ev.payload }, { modeName: ev.modeName }, { status: 'complete', pass: ev.pass })) {
+      ui.progress.textContent = 'BLOCKS CRC OK BUT PAYLOAD NOT VALID \u00b7 pass ' + ev.pass;
+    }
   }
 
   // ---------- WAV drop zone ----------
@@ -477,12 +542,17 @@
     return v.filter(function (e) {
       return e && TYPES.indexOf(e.type) >= 0 && typeof e.text === 'string' &&
         typeof e.t === 'number' && isFinite(e.t);
+    }).map(function (e) {
+      if (e.status !== 'complete' && e.status !== 'incomplete') delete e.status;
+      return e;
     }).slice(0, LOG_MAX);
   }
 
-  function addLog(type, text) {
+  function addLog(type, text, meta) {
     var list = readLog();
-    list.unshift({ t: Date.now(), type: type, text: text });
+    var entry = { t: Date.now(), type: type, text: text };
+    if (meta) ['status', 'pass', 'have', 'total'].forEach(function (k) { if (meta[k] !== undefined) entry[k] = meta[k]; });
+    list.unshift(entry);
     list.splice(LOG_MAX);
     save(KEY.log, list);
     renderLog(list);
@@ -587,9 +657,15 @@
     var meta = el('div', { class: 'log-meta' });
     var d = new Date(entry.t);
     meta.appendChild(el('span', { class: 'tag' }, TYPE_LABEL[entry.type]));
+    if (entry.status === 'complete') meta.appendChild(el('span', { class: 'log-status' }, 'COMPLETE (CRC ok) \u00b7 pass ' + entry.pass));
+    if (entry.status === 'incomplete') {
+      li.dataset.status = 'incomplete';
+      meta.appendChild(el('span', { class: 'log-status' }, 'INCOMPLETE \u00b7 pass ' + entry.pass + ' \u00b7 ' + entry.have + '/' + entry.total + ' bytes'));
+    }
     meta.appendChild(el('time', { class: 'log-time', datetime: d.toISOString() }, d.toLocaleTimeString()));
     li.appendChild(meta);
-    if (entry.type === 'url') li.appendChild(urlBody(entry.text));
+    if (entry.status === 'incomplete') li.appendChild(el('p', { class: 'log-body' }, entry.text));
+    else if (entry.type === 'url') li.appendChild(urlBody(entry.text));
     else if (entry.type === 'text') li.appendChild(el('p', { class: 'log-body' }, entry.text));
     else if (entry.type === 'wifi') li.appendChild(wifiBody(entry.text));
     else li.appendChild(vcardBody(entry.text));
@@ -598,9 +674,10 @@
 
   function renderLog(list) {
     list = list || readLog();
-    ui.log.replaceChildren(ui.logEmpty);
+    var liveNodes = Object.keys(live).map(function (k) { return live[k].li; });
+    ui.log.replaceChildren.apply(ui.log, liveNodes.concat([ui.logEmpty]));
     list.forEach(function (e) { ui.log.appendChild(renderItem(e)); });
-    ui.logEmpty.hidden = list.length > 0;
+    ui.logEmpty.hidden = list.length > 0 || liveNodes.length > 0;
   }
 
   // ---------- Encode tab ----------
@@ -625,8 +702,12 @@
     }
   }
 
+  // One burst per 32-byte block, the whole message repeated REPEATS times with a fresh random MSGID.
   function encodeSamples() {
-    return BS.encodeMessage(ui.encType.value, encodeText(), ui.encMode.value, ENC_SR);
+    var type = ui.encType.value;
+    var payload = BS.encodePayload(type, encodeText());
+    var blocks = BS.buildBlocks(payload, type, ui.encMode.value, Math.floor(Math.random() * 256), ENC_SR);
+    return BS.buildPasses(blocks, Number(ui.encRepeats.value) || 5, ENC_SR);
   }
 
   function encodeError(err) {
@@ -643,6 +724,14 @@
     });
 
     ui.visual.addEventListener('change', function () { setVisual(ui.visual.value); });
+
+    ui.budget.value = String(budgetSetting());
+    ui.budget.addEventListener('change', function () {
+      var b = Number(ui.budget.value);
+      if (BUDGETS.indexOf(b) < 0) b = BUDGET_DEFAULT;
+      save(KEY.budget, b);
+      if (audio) audio.decoder.setBudget(b);
+    });
 
     ui.listen.addEventListener('click', function () {
       if (audio) stopListening(); else startListening();

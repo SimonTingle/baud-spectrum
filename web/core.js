@@ -1080,12 +1080,10 @@ function acousticDecode(x, sr, log) {
 }
 
 /* ---------- Offline decode of a whole recording ---------- */
-function decodeBuffer(x, sr, log, opts) {
+// Runs the legacy demodulators over x in priority order. onRaw(bytes, kind, hi) gets each
+// RS-protected candidate burst and returns true to stop the scan.
+function legacyScan(x, sr, log, onRaw) {
   log = log || function () {};
-  if (!(x instanceof Float32Array)) x = Float32Array.from(x);
-  if (x.length < sr * 0.3) return null;
-  // Acoustic first: its chirp search rejects other audio cheaply, while the legacy demods are slow on long input.
-  if (!(opts && opts.acoustic === false)) { const a = acousticDecode(x, sr, log); if (a) return a; }
   const det = detectMode(x, sr);
   log('detect: ' + (det || 'unknown, trying all'));
   const cache = {};
@@ -1108,13 +1106,24 @@ function decodeBuffer(x, sr, log, opts) {
     else if (kind === 'afsk') frames = fskDemod(afskMetrics(x, sr, AFSK), sr, AFSK, 0);
     else frames = fskDemod(ultraMetrics(x, sr, ULTRA), sr, ULTRA, 0.2);
     log(kind + (hi ? '/' + hi : '') + ': ' + frames.length + ' candidate burst(s)');
-    for (const f of frames) {
-      const fr = parseFrame(f);
-      if (!fr) { log('  burst of ' + f.length + ' bytes failed RS/magic/CRC'); continue; }
-      return { kind, mode: fr.mode, modeName: MODE_NAMES[fr.mode], ptype: fr.ptype, version: fr.version, payload: fr.payload };
-    }
+    for (const f of frames) if (onRaw(f, kind, hi)) return;
   }
-  return null;
+}
+
+function decodeBuffer(x, sr, log, opts) {
+  log = log || function () {};
+  if (!(x instanceof Float32Array)) x = Float32Array.from(x);
+  if (x.length < sr * 0.3) return null;
+  // Acoustic first: its chirp search rejects other audio cheaply, while the legacy demods are slow on long input.
+  if (!(opts && opts.acoustic === false)) { const a = acousticDecode(x, sr, log); if (a) return a; }
+  let out = null;
+  legacyScan(x, sr, log, (f, kind) => {
+    const fr = parseFrame(f);
+    if (!fr) { log('  burst of ' + f.length + ' bytes failed RS/magic/CRC'); return false; }
+    out = { kind, mode: fr.mode, modeName: MODE_NAMES[fr.mode], ptype: fr.ptype, version: fr.version, payload: fr.payload };
+    return true;
+  });
+  return out;
 }
 
 /* ---------- Encode ---------- */
@@ -1150,16 +1159,171 @@ function toWav(x, sr) {
   return out;
 }
 
+/* ---------- Multi-pass blocks (protocol v3, docs/FILL_IN_SPEC.md) ---------- */
+const BLOCK_DATA = 32, BLOCK_MAX_CNT = 32, BLOCK_VER = 3, BLOCK_HDR = 12;
+const blockLen = (idx, cnt, totlen) => idx === cnt - 1 ? totlen - BLOCK_DATA * (cnt - 1) : BLOCK_DATA;
+
+function modulateFrame(frame, mode, sr) {
+  if (isAcousticMode(mode)) return acModulate(frame, AC_SPEED_BY_MODE[mode], sr);
+  let burst;
+  if (mode <= 2) burst = spectrumModulate(frame, MODE_NAMES[mode], sr);
+  else burst = fskModulate(frame, sr, mode === 3 ? AFSK : ULTRA);
+  const gap = pyRound(0.2 * sr), out = new Float32Array(burst.length + gap);
+  out.set(burst);
+  return out;
+}
+
+/** RS-protected v3 frame bytes, one per 32-byte block (the modem input). */
+function blockFrames(payloadBytes, ptype, modeName, msgid) {
+  const t = typeId(ptype), mode = resolveMode(modeName);
+  if (!(t in TYPE_NAMES)) throw new Error('unknown payload type');
+  if (mode > 9) throw new Error('unknown mode');
+  const p = payloadBytes;
+  if (p.length < 1 || p.length > maxPayload(t)) throw new Error('payload length out of range: ' + p.length);
+  if (msgid === undefined) msgid = Math.floor(Math.random() * 256);
+  if (!Number.isInteger(msgid) || msgid < 0 || msgid > 255) throw new Error('msgid must be 0..255');
+  const cnt = Math.ceil(p.length / BLOCK_DATA), msgcrc = crc16(p), out = [];
+  for (let idx = 0; idx < cnt; idx++) {
+    const data = p.subarray(idx * BLOCK_DATA, Math.min(p.length, (idx + 1) * BLOCK_DATA));
+    const hdr = Uint8Array.of(0x42, 0x53, (BLOCK_VER << 4) | mode, t, msgid, idx, cnt,
+      p.length >> 8, p.length & 255, msgcrc >> 8, msgcrc & 255, data.length);
+    const body = concatBytes([hdr.subarray(2), data]);
+    const crc = crc16(body);
+    out.push(rsProtect(concatBytes([hdr, data, Uint8Array.of(crc >> 8, crc & 255)])));
+  }
+  return out;
+}
+
+/** One burst per block (Float32Array each); msgid random 0-255 when omitted. */
+function buildBlocks(payloadBytes, ptype, modeName, msgid, sr) {
+  sr = sr || 44100;
+  const mode = resolveMode(modeName);
+  return blockFrames(payloadBytes, ptype, mode, msgid).map(f => modulateFrame(f, mode, sr));
+}
+
+/** Concatenates blocks into `repeats` passes with 0.5 s of silence between passes. */
+function buildPasses(blocks, repeats, sr) {
+  sr = sr || 44100;
+  const pass = blocks.reduce((a, b) => a + b.length, 0), gap = pyRound(0.5 * sr);
+  const out = new Float32Array(pass * repeats + gap * Math.max(0, repeats - 1));
+  let o = 0;
+  for (let r = 0; r < repeats; r++) {
+    if (r > 0) o += gap;
+    for (const b of blocks) { out.set(b, o); o += b.length; }
+  }
+  return out;
+}
+
+/** RS-protected bytes of one v3 block -> Block record, or null (magic, version, CRC, layout). */
+function parseBlock(data) {
+  const core = rsRecover(data);
+  if (!core || core.length < BLOCK_HDR + 2) return null;
+  if (core[0] !== 0x42 || core[1] !== 0x53 || core[2] >> 4 !== BLOCK_VER) return null;
+  const mode = core[2] & 15, ptype = core[3];
+  if (mode > 9 || !(ptype in TYPE_NAMES)) return null;
+  const msgid = core[4], idx = core[5], cnt = core[6];
+  const totlen = (core[7] << 8) | core[8], msgcrc = (core[9] << 8) | core[10], len = core[11];
+  if (cnt < 1 || cnt > BLOCK_MAX_CNT || idx >= cnt) return null;
+  if (totlen < 1 || totlen > maxPayload(ptype) || Math.ceil(totlen / BLOCK_DATA) !== cnt) return null;
+  if (len !== blockLen(idx, cnt, totlen) || core.length !== BLOCK_HDR + len + 2) return null;
+  const crc = (core[core.length - 2] << 8) | core[core.length - 1];
+  if (crc16(core.subarray(2, core.length - 2)) !== crc) return null;
+  return { mode, ptype, msgid, idx, cnt, totlen, msgcrc, data: core.slice(BLOCK_HDR, BLOCK_HDR + len) };
+}
+
+// Displays bytes as UTF-8 without replacement: each byte of an invalid run becomes '_'.
+function utf8Display(b) {
+  let out = '';
+  for (let i = 0; i < b.length;) {
+    const c = b[i];
+    const n = c < 0x80 ? 1 : (c >= 0xC2 && c < 0xE0) ? 2 : (c >= 0xE0 && c < 0xF0) ? 3 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+    let ok = n > 0 && i + n <= b.length;
+    let cp = n === 1 ? c : n === 2 ? c & 0x1F : n === 3 ? c & 0x0F : c & 0x07;
+    for (let k = 1; ok && k < n; k++) {
+      const cc = b[i + k];
+      if ((cc & 0xC0) !== 0x80) ok = false; else cp = (cp << 6) | (cc & 0x3F);
+    }
+    if (ok && ((n === 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) || (n === 4 && (cp < 0x10000 || cp > 0x10FFFF)))) ok = false;
+    if (ok) { out += String.fromCodePoint(cp); i += n; } else { out += '_'; i++; }
+  }
+  return out;
+}
+
+/** Reassembles v3 blocks keyed by (MSGID, TYPE, MSGCRC). feed() and flush() return events:
+ *  {kind:'message', type, ptype, msgid, pass, payload} once per complete CRC-verified message, and
+ *  {kind:'progress', type, ptype, msgid, pass, have, total, text, final} after each new block and on timeout.
+ *  A key with no new block for `budget` seconds is abandoned (final progress, then dropped). */
+class Assembler {
+  constructor(opts) {
+    opts = opts || {};
+    this.budget = opts.budget || 60;
+    this.now = opts.now || (() => Date.now() / 1000);
+    this.pending = new Map(); // key -> entry
+    this.done = new Map();    // key -> last seen, for completed messages (repeat passes are not re-emitted)
+  }
+  feed(b) {
+    const now = this.now(), events = [];
+    const key = b.msgid + ':' + b.ptype + ':' + b.msgcrc;
+    if (this.done.has(key)) { this.done.set(key, now); return events; }
+    let e = this.pending.get(key);
+    if (!e) {
+      e = { key, ptype: b.ptype, msgid: b.msgid, cnt: b.cnt, totlen: b.totlen, msgcrc: b.msgcrc, mode: b.mode,
+        blocks: new Map(), counts: new Array(b.cnt).fill(0), last: now };
+      this.pending.set(key, e);
+    }
+    if (e.cnt !== b.cnt || e.totlen !== b.totlen) return events;
+    e.counts[b.idx]++;
+    e.last = now;
+    if (e.blocks.has(b.idx)) return events;
+    e.blocks.set(b.idx, b.data);
+    if (e.blocks.size === e.cnt) {
+      const payload = concatBytes(Array.from({ length: e.cnt }, (_, i) => e.blocks.get(i)));
+      if (crc16(payload) === e.msgcrc) {
+        this.pending.delete(key);
+        this.done.set(key, now);
+        events.push({ kind: 'message', key, type: TYPE_NAMES[e.ptype], ptype: e.ptype, msgid: e.msgid, modeName: MODE_NAMES[e.mode],
+          pass: Math.max(...e.counts), payload });
+        return events;
+      }
+    }
+    events.push(this._progress(e, false));
+    return events;
+  }
+  flush(now) {
+    if (now === undefined) now = this.now();
+    const events = [];
+    for (const [key, e] of this.pending) {
+      if (now - e.last >= this.budget) { this.pending.delete(key); events.push(this._progress(e, true)); }
+    }
+    for (const [key, t] of this.done) if (now - t >= this.budget) this.done.delete(key);
+    return events;
+  }
+  _progress(e, final) {
+    const bytes = new Uint8Array(e.totlen);
+    let have = 0;
+    for (let i = 0; i < e.cnt; i++) {
+      const d = e.blocks.get(i), off = i * BLOCK_DATA;
+      if (d) { bytes.set(d, off); have += d.length; } else bytes.fill(0xFF, off, off + blockLen(i, e.cnt, e.totlen));
+    }
+    return { kind: 'progress', key: e.key, type: TYPE_NAMES[e.ptype], ptype: e.ptype, msgid: e.msgid, modeName: MODE_NAMES[e.mode],
+      pass: Math.max(...e.counts), have, total: e.totlen, text: utf8Display(bytes), final };
+  }
+}
+
 /* ---------- Incremental decoder for live audio ---------- */
 class StreamDecoder {
-  constructor(sr, onMessage, onState) {
+  // opts: {budget (s, default 60), onEvent(ev)} where ev is an Assembler message or progress event.
+  constructor(sr, onMessage, onState, opts) {
     this.sr = sr; this.onMessage = onMessage || function () {}; this.onState = onState || function () {};
+    this.opts = opts || {}; this.onEvent = this.opts.onEvent || function () {};
+    this.asm = new Assembler({ budget: this.opts.budget, now: () => this.t });
     this.reset();
   }
+  setBudget(s) { this.asm.budget = s; }
   reset() {
     this.pre = []; this.seg = null; this.len = 0; this.floor = null; this.t = 0;
     this.lastActive = 0; this.lastTry = 0; this.recent = new Map();
-    this.ac = new AcousticRx(this.sr); this.acBudget = 3; this.acOn = false;
+    this.ac = new AcousticRx(this.sr); this.acBudget = 3; this.acOn = false; this.lastSweep = 0;
   }
   feed(chunk) {
     const sr = this.sr;
@@ -1168,6 +1332,7 @@ class StreamDecoder {
     if (this.floor === null) this.floor = r;
     const active = r > Math.max(0.004, this.floor * 4);
     this.t += chunk.length / sr;
+    if (this.t - this.lastSweep >= 0.5) { this.lastSweep = this.t; this._emit(this.asm.flush(this.t)); }
     // Acoustic bursts: chirp search + incremental decode, a few ms of work per call.
     for (const f of this.ac.feed(chunk, this.acBudget)) this._acousticFrame(f);
     if (this.ac.active !== this.acOn) {
@@ -1197,10 +1362,13 @@ class StreamDecoder {
     for (const f of this.ac.flush()) this._acousticFrame(f);
     if (this.acOn) { this.acOn = false; this.onState(false); }
     if (this.seg) { this._attempt(); this._drop(); }
+    this._emit(this.asm.flush(Infinity));
   }
+  _emit(events) { for (const ev of events) this.onEvent(ev); }
   _acousticFrame(raw) {
     const fr = parseFrame(raw);
     if (fr) this._deliver({ kind: 'acoustic', mode: fr.mode, modeName: MODE_NAMES[fr.mode], ptype: fr.ptype, version: fr.version, payload: fr.payload }, 0);
+    else { const b = parseBlock(raw); if (b) this._emit(this.asm.feed(b)); }
   }
   _drop() { this.seg = null; this.len = 0; this.pre = []; this.onState(false); }
   _audio() {
@@ -1210,10 +1378,17 @@ class StreamDecoder {
   }
   _attempt() {
     const audio = this._audio(), dur = audio.length / this.sr;
-    const res = decodeBuffer(audio, this.sr, undefined, { acoustic: false });
-    if (!res) return;
+    let res = null, blocks = false;
+    legacyScan(audio, this.sr, undefined, (raw, kind) => {
+      const fr = parseFrame(raw);
+      if (fr) { res = { kind, mode: fr.mode, modeName: MODE_NAMES[fr.mode], ptype: fr.ptype, version: fr.version, payload: fr.payload }; return true; }
+      const b = parseBlock(raw);
+      if (b) { blocks = true; this._emit(this.asm.feed(b)); }
+      return false;
+    });
+    if (!res && !blocks) return;
     this._drop();
-    this._deliver(res, dur);
+    if (res) this._deliver(res, dur);
   }
   _deliver(res, dur) {
     const key = res.mode + ':' + res.ptype + ':' + Array.from(res.payload).join(',');
@@ -1229,6 +1404,7 @@ class StreamDecoder {
 
 return { crc16, rsProtect, rsRecover, buildFrame, parseFrame, prefixEncode, prefixDecode, validateUrl,
   encodePayload, decodeMessage, decodeBuffer, encodeMessage, toWav, StreamDecoder,
+  buildBlocks, blockFrames, buildPasses, parseBlock, Assembler, blockLen, utf8Display,
   acModulate, AcousticRx, rsDecodeChunk, spectrumModulate, spectrumDemod, fskModulate, bandpass, agc, lp2, crossings, detectMode, pyRound,
   MODES, MODE_NAMES, TYPES };
 });
