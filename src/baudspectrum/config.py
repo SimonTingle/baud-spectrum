@@ -34,6 +34,7 @@ class Config:
     trust: str = "tofu"
     dedupe_s: float = 30.0
     min_interval_s: float = 5.0
+    budget_s: float = 60.0  # v3 multi-pass: abandon a message after this much silence
     beep: bool = True
     history_path: Path = field(default_factory=_default_history_path)
     log_path: Path = field(default_factory=_default_log_path)

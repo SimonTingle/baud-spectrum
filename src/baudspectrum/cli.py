@@ -20,7 +20,7 @@ from baudspectrum.codec.types import Mode, PayloadType
 from baudspectrum.config import Config
 from baudspectrum.install import autostart
 from baudspectrum.io import tape, wav
-from baudspectrum.modem import mode_from, transmit
+from baudspectrum.modem import mode_from, transmit_blocks
 from baudspectrum.modem import sim as channel
 
 SAMPLE_RATE = 44100
@@ -95,6 +95,13 @@ def _speed_literal(speed: str) -> Literal["rom", "turbo", "hyper"]:
     default=None,
     help="Destination for --export.",
 )
+@click.option(
+    "--repeats",
+    type=click.IntRange(min=1),
+    default=5,
+    show_default=True,
+    help="Send the whole message this many times (multi-pass; receiver merges passes).",
+)
 @click.option("--visual", type=click.Choice(["bar", "border", "wave"]), default=None)
 @click.option("--no-theme", is_flag=True, help="Skip the boot screen and theme colours.")
 @click.option(
@@ -120,6 +127,7 @@ def encode(
     play: bool,
     export_fmt: str | None,
     export_path: Path | None,
+    repeats: int,
     visual: str | None,
     no_theme: bool,
     sim_noise: float | None,
@@ -146,7 +154,7 @@ def encode(
     if export_fmt is not None and mode not in _SPECTRUM_SPEEDS:
         raise click.UsageError("tape export is only available for Spectrum modes")
 
-    x = transmit(body, mode, ptype)
+    x = transmit_blocks(body, mode, ptype, repeats=repeats)
     if sim_noise is not None or sim_wow is not None:
         snr = sim_noise if sim_noise is not None else math.inf
         x = channel.degrade(x, snr_db=snr, wow_pct=sim_wow or 0.0, sr=SAMPLE_RATE)
@@ -220,12 +228,20 @@ def _run_daemon(cfg: Config) -> None:
     help="YAML config file.",
 )
 @click.option("--verbose", is_flag=True, help="Debug logging.")
+@click.option(
+    "--budget",
+    type=click.FloatRange(min=0, min_open=True),
+    default=None,
+    metavar="SECONDS",
+    help="Abandon a multi-pass message after this much silence (default: config, else 60).",
+)
 def listen(
     device: str | None,
     daemon: bool,
     gui: bool,
     config_path: Path | None,
     verbose: bool,
+    budget: float | None,
 ) -> None:
     """Listen on an audio input and open decoded URLs."""
     if daemon and gui:
@@ -233,6 +249,8 @@ def listen(
     cfg = _load_config(config_path)
     if device is not None:
         cfg = dataclasses.replace(cfg, device=int(device) if device.isdigit() else device)
+    if budget is not None:
+        cfg = dataclasses.replace(cfg, budget_s=budget)
     log_mod.setup(cfg.log_path, verbose=verbose)
 
     if gui:
