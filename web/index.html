@@ -166,6 +166,7 @@
   <nav class="tabs" role="tablist" aria-label="Sections">
     <button id="tab-listen" class="tab" type="button" role="tab" aria-selected="true" aria-controls="panel-listen" data-tab="listen">LISTEN</button>
     <button id="tab-encode" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-encode" data-tab="encode">ENCODE</button>
+    <button id="tab-settings" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-settings" data-tab="settings">SETTINGS</button>
   </nav>
 
   <main class="main">
@@ -229,12 +230,27 @@
           </div>
         </header>
 
+        <p id="progress" class="progress" role="status" aria-live="polite" hidden></p>
+
         <ul id="log" class="log-list">
           <li class="log-empty" hidden>NO MESSAGES YET</li>
 
         </ul>
       </section>
 
+    </section>
+
+    <!-- SETTINGS tab -->
+    <section id="panel-settings" class="panel panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
+      <div class="field">
+        <label for="budget-select" class="label">BUDGET</label>
+        <select id="budget-select" class="select">
+          <option value="30">30 S</option>
+          <option value="60" selected>60 S</option>
+          <option value="120">120 S</option>
+        </select>
+        <p class="counter">A PARTIAL MESSAGE IS ABANDONED AFTER THIS MANY SECONDS WITHOUT A NEW BLOCK.</p>
+      </div>
     </section>
 
     <!-- ENCODE tab -->
@@ -275,6 +291,18 @@
               <option value="ultrasonic">ULTRASONIC (CABLE/WAV)</option>
             </optgroup>
           </select>
+        </div>
+
+        <div class="field">
+          <label for="enc-repeats" class="label">REPEATS</label>
+          <select id="enc-repeats" class="select">
+            <option value="auto" selected>AUTO</option>
+            <option value="1">1 PASS</option>
+            <option value="3">3 PASSES</option>
+            <option value="5">5 PASSES</option>
+            <option value="8">8 PASSES</option>
+          </select>
+          <p id="enc-estimate" class="counter" aria-live="polite"></p>
         </div>
 
         <div class="btn-row">

@@ -590,6 +590,23 @@ body[data-visual="all"] #stripes { display: none; }
 .log-item[data-type="text"]  { border-left-color: var(--bright-white); }
 .log-item[data-type="wifi"]  { border-left-color: var(--bright-yellow); }
 .log-item[data-type="vcard"] { border-left-color: var(--bright-magenta); }
+.log-item[data-status="incomplete"] { border-style: dashed; border-left-style: solid; }
+.log-item[data-status="live"] { border-left-color: var(--bright-yellow); }
+
+.log-status {
+  font-size: 0.7rem;
+  letter-spacing: 0.05em;
+  color: var(--bright-yellow);
+}
+
+.progress {
+  margin: 0;
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+  color: var(--bright-yellow);
+}
+
+.panel-settings { max-width: 28rem; }
 
 .log-meta {
   display: flex;

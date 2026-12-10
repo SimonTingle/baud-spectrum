@@ -307,4 +307,167 @@ print(f.mode.name, pl.decode(f.ptype, f.payload).text)
     assert.deepEqual(got, ['first', 'second']); ok('StreamDecoder distinct messages');
   }
 }
+// ---- protocol v3: multi-pass blocks ----
+{
+  const T = 'Fill-in test: two 32-byte blocks of ASCII text, sent twice over.';
+  const pay = BS.encodePayload('text', T);
+  const decodeAll = (x) => {
+    const msgs = [];
+    const d = new BS.StreamDecoder(SR, () => {}, () => {}, { budget: 60, onEvent: e => { if (e.kind === 'message') msgs.push(e); } });
+    for (let i = 0; i < x.length; i += 4096) d.feed(x.subarray(i, i + 4096));
+    d.flush();
+    return msgs;
+  };
+  const textOf = m => BS.decodeMessage({ ptype: m.ptype, payload: m.payload }).text;
+
+  // Block layout and CRC checks.
+  const frames = BS.blockFrames(pay, 1, 'turbo', 42);
+  assert.equal(frames.length, 2);
+  const b0 = BS.parseBlock(frames[0]), b1 = BS.parseBlock(frames[1]);
+  assert.equal(b0.idx, 0); assert.equal(b0.cnt, 2); assert.equal(b0.data.length, 32);
+  assert.equal(b1.idx, 1); assert.equal(b1.data.length, pay.length - 32); assert.equal(b1.msgid, 42);
+  assert.equal(b0.repeats, 5); assert.equal(BS.parseBlock(BS.blockFrames(pay, 1, 'turbo', 42, 8)[1]).repeats, 8);
+  assert.throws(() => BS.blockFrames(pay, 1, 'turbo', 42, 9));
+  const corrupt = Uint8Array.from(frames[0]); corrupt[5] ^= 0x10; // RS can absorb a few bytes, so flip many
+  for (let i = 0; i < corrupt.length; i++) corrupt[i] ^= 0xA5;
+  assert.equal(BS.parseBlock(corrupt), null);
+  ok('v3 block layout parses (REPEATS in header); corrupted block rejected');
+
+  // Assembler: out-of-order, duplicate, progress text, completion.
+  let clock = 0;
+  const asm = new BS.Assembler({ budget: 30, now: () => clock });
+  let ev = asm.feed(b1);
+  assert.equal(ev.length, 1); assert.equal(ev[0].kind, 'progress'); assert.equal(ev[0].final, false);
+  assert.equal(ev[0].have, b1.data.length); assert.equal(ev[0].total, pay.length);
+  assert.equal(ev[0].text, '_'.repeat(32) + T.slice(32));
+  assert.equal(asm.feed(b1).length, 0, 'duplicate block emits nothing');
+  ev = asm.feed(b0);
+  assert.equal(ev.length, 1); assert.equal(ev[0].kind, 'message'); assert.equal(ev[0].type, 'text');
+  // pass = max receipts of one IDX; the duplicate above was a second receipt of block 1.
+  assert.equal(textOf(ev[0]), T); assert.equal(ev[0].pass, 2);
+  assert.equal(asm.feed(b0).length, 0, 'repeat pass of a completed message is not re-emitted');
+  ok('Assembler: out-of-order, duplicates, "_" for missing bytes, one message');
+
+  // Assembler: timeout abandons a partial message with a final progress event.
+  clock = 100;
+  const other = BS.parseBlock(BS.blockFrames(pay, 1, 'turbo', 7)[0]);
+  asm.feed(other);
+  assert.equal(asm.flush(120).length, 0);
+  ev = asm.flush(131);
+  assert.equal(ev.length, 1); assert.equal(ev[0].kind, 'progress'); assert.equal(ev[0].final, true);
+  assert.equal(ev[0].msgid, 7); assert.equal(asm.flush(200).length, 0);
+  ok('Assembler: silent key abandoned after budget with final progress');
+
+  // JS encode -> JS decode for every cable and acoustic mode; two passes, one COMPLETE each.
+  for (const mode of ['rom', 'turbo', 'afsk', 'ultrasonic', 'acoustic_balanced']) {
+    const blocks = BS.buildBlocks(pay, 1, mode, 42, SR);
+    assert.equal(blocks.length, 2);
+    const msgs = decodeAll(BS.buildPasses(blocks, 2, SR));
+    assert.equal(msgs.length, 1, mode + ' messages');
+    assert.equal(textOf(msgs[0]), T); assert.equal(msgs[0].msgid, 42);
+    ok(`v3 js roundtrip ${mode}: 2 blocks x 2 passes -> one message`);
+  }
+}
+
+// ---- protocol v3: automatic REPEATS, per-message budget ----
+{
+  const shortUrl = BS.encodePayload('url', 'https://www.example.com/hi');
+  const long260 = 'The quick brown fox jumps over the lazy dog. '.repeat(6).slice(0, 260);
+  const longPay = BS.encodePayload('text', long260);
+  assert.equal(BS.autoRepeats(shortUrl.length, 'rom', SR), 8);
+  assert.equal(BS.autoRepeats(shortUrl.length, 'acoustic_balanced', SR), 8);
+  assert.equal(BS.autoRepeats(longPay.length, 'acoustic_balanced', SR), 3);
+  const bal = BS.buildBlocks(longPay, 'text', 'acoustic_balanced', 5, SR);
+  assert.equal(bal.length, 9);
+  assert.equal(BS.parseBlock(BS.blockFrames(longPay, 'text', 'acoustic_balanced', 5, 3)[0]).repeats, 3);
+  const airBal = bal.reduce((a, b) => a + b.length, 0) / SR;
+  assert.ok(Math.abs(airBal - BS.passAirtime(longPay.length, 'acoustic_balanced', SR)) < 1e-6, 'passAirtime matches the modulated blocks');
+  const romBlocks = BS.buildBlocks(longPay, 'text', 'rom', 5, SR);
+  const airRom = romBlocks.reduce((a, b) => a + b.length, 0) / SR;
+  assert.ok(Math.abs(airRom - BS.passAirtime(longPay.length, 'rom', SR)) / airRom < 0.05, 'cable pass estimate within 5% of actual');
+  ok(`auto REPEATS: short URL -> 8, 260-char balanced -> 3 (pass ${airBal.toFixed(2)} s), cable estimate ${airRom.toFixed(2)} s`);
+
+  // Budget per message = max(30, 1.3 x REPEATS x pass + 5, manual). Header-driven: manual 30 s is overridden.
+  const frames = BS.blockFrames(longPay, 'text', 'acoustic_balanced', 5, 3).map(f => BS.parseBlock(f));
+  let clock = 0;
+  const asm = new BS.Assembler({ budget: 30, sr: SR, now: () => clock });
+  asm.feed(frames[0]);
+  const want = Math.max(30, 1.3 * 3 * airBal + 5);
+  assert.equal(asm.flush(want - 1).length, 0, 'no abandon before the header budget');
+  assert.equal(asm.flush(want + 0.01)[0].final, true, 'abandoned after the header budget');
+  ok(`Assembler budget from header: ${want.toFixed(1)} s (manual 30 s overridden)`);
+}
+
+// ---- protocol v3: Python cross-check (skipped when baudspectrum is not importable) ----
+{
+  const pyEnv = { ...process.env, PYTHONPATH: path.join(here, '..', 'src') + path.delimiter + (process.env.PYTHONPATH || '') };
+  const havePy = spawnSync('python3', ['-c', 'import baudspectrum'], { env: pyEnv }).status === 0;
+  if (!havePy) console.log('skip v3 python cross-check: python3 cannot import baudspectrum');
+  else {
+    const T = 'Python and JS agree on v3 blocks: two blocks, ASCII.';
+    const pay = BS.encodePayload('text', T);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bs-v3py-'));
+    // Python writes a 2-block, 2-pass WAV per mode (framing/fec from src, modulators from src).
+    const gen = `
+import sys, struct, wave
+import numpy as np
+from baudspectrum.codec import fec, framing
+from baudspectrum.modem import spectrum, afsk, acoustic
+d, msg = sys.argv[1], sys.argv[2].encode('utf-8')
+SR = 44100
+def frames(payload, mode, msgid):
+    cnt = (len(payload) + 31) // 32; crc = framing.crc16(payload); out = []
+    for idx in range(cnt):
+        data = payload[idx * 32:(idx + 1) * 32]
+        body = bytes([0x30 | mode, 1, msgid, idx, cnt, 2]) + struct.pack('>HH', len(payload), crc) + bytes([len(data)]) + data
+        out.append(fec.protect(b'BS' + body + struct.pack('>H', framing.crc16(body))))
+    return out
+def burst(frame, mode):
+    if mode == 1: return spectrum.modulate(frame, 'turbo', SR)
+    if mode == 3: return afsk.modulate(frame, SR)
+    return acoustic.modulate(frame, 'balanced', SR)
+for mode in (1, 3, 6):
+    bursts = [np.concatenate([burst(f, mode), np.zeros(int(0.2 * SR), np.float32)]) for f in frames(msg, mode, 42)]
+    gap = np.zeros(int(0.5 * SR), np.float32)
+    one = np.concatenate(bursts)
+    x = np.concatenate([one, gap, one])
+    pcm = (np.clip(x, -1, 1) * 32767).astype('<i2')
+    with wave.open(f'{d}/py_{mode}.wav', 'wb') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR); w.writeframes(pcm.tobytes())
+`;
+    execFileSync('python3', ['-c', gen, dir, T], { env: pyEnv, stdio: ['ignore', 'inherit', 'inherit'] });
+    for (const mode of [1, 3, 6]) {
+      const b = fs.readFileSync(path.join(dir, `py_${mode}.wav`));
+      const x = new Float32Array(Math.floor((b.length - 44) / 2));
+      for (let i = 0; i < x.length; i++) x[i] = b.readInt16LE(44 + 2 * i) / 32768;
+      const msgs = [];
+      const d = new BS.StreamDecoder(SR, () => {}, () => {}, { budget: 60, onEvent: e => { if (e.kind === 'message') msgs.push(e); } });
+      for (let i = 0; i < x.length; i += 4096) d.feed(x.subarray(i, i + 4096));
+      d.flush();
+      assert.equal(msgs.length, 1, `python mode ${mode}: one message`);
+      assert.equal(BS.decodeMessage({ ptype: msgs[0].ptype, payload: msgs[0].payload }).text, T);
+      ok(`v3 python wav -> js decode (mode ${mode})`);
+    }
+
+    // JS blocks -> Python parses the frames (fec + CRCs) and reassembles the payload.
+    const hex = BS.blockFrames(pay, 1, 'turbo', 9, 2).map(f => Array.from(f, v => v.toString(16).padStart(2, '0')).join(''));
+    const check = `
+import sys, json, struct
+from baudspectrum.codec import fec, framing
+parts = {}; cnt = None; totlen = msgcrc = None
+for h in json.loads(sys.stdin.read()):
+    core = fec.recover(bytes.fromhex(h))
+    assert core is not None and core[:2] == b'BS' and core[2] >> 4 == 3
+    assert framing.crc16(core[2:-2]) == struct.unpack('>H', core[-2:])[0]
+    cnt = core[6]; assert core[7] == 2; totlen, msgcrc = struct.unpack('>HH', core[8:12]); ln = core[12]
+    assert len(core) == 13 + ln + 2
+    parts[core[5]] = core[13:13 + ln]
+payload = b''.join(parts[i] for i in sorted(parts))
+assert len(parts) == cnt and len(payload) == totlen and framing.crc16(payload) == msgcrc
+sys.stdout.write(payload.decode('utf-8'))
+`;
+    const out = execFileSync('python3', ['-c', check], { env: pyEnv, input: JSON.stringify(hex), encoding: 'utf8' });
+    assert.equal(out, T); ok('v3 js blocks -> python parse + reassemble (fec, block CRC, payload CRC)');
+  }
+}
 console.log('all passed');

@@ -34,6 +34,9 @@ class Config:
     trust: str = "tofu"
     dedupe_s: float = 30.0
     min_interval_s: float = 5.0
+    # v3 multi-pass: silence after which a message is abandoned. None (default) = automatic
+    # from the header (max(30 s, 1.3 x REPEATS x pass airtime + 5 s)); a value is a floor.
+    budget_s: float | None = None
     beep: bool = True
     history_path: Path = field(default_factory=_default_history_path)
     log_path: Path = field(default_factory=_default_log_path)

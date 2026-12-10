@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 import numpy as np
 
+from baudspectrum.codec import blocks as block_codec
 from baudspectrum.codec import fec, framing
 from baudspectrum.codec import payload as payload_codec
 from baudspectrum.codec.types import Mode, PayloadType
@@ -136,6 +137,8 @@ class _Listener:
         make_demod: Callable[[Mode], _Demod],
         clock: Callable[[], float] = time.monotonic,
         acoustic: _ChirpDemod | None = None,
+        budget: float | None = None,
+        pass_seconds: block_codec.PassAirtime | None = None,
     ) -> None:
         self._emit = on_event
         self._opener = opener
@@ -152,6 +155,9 @@ class _Listener:
         self._last_active = clock()
         self._last_msg: tuple[PayloadType, str] | None = None
         self._last_msg_t: float | None = None
+        self._assembler = block_codec.Assembler(
+            budget=budget, clock=clock, pass_seconds=pass_seconds
+        )
 
     def start(self, mode: Mode, fixed: bool) -> None:
         self._demod = self._make_demod(mode)
@@ -162,6 +168,8 @@ class _Listener:
     async def process(self, raw: np.ndarray) -> None:
         self._emit(Event("level", _level(raw)))
         now = self._clock()
+        for ev in self._assembler.flush(now):
+            await self._on_assembled(ev)
         if _rms(raw) > SILENCE_RMS:
             self._last_active = now
         x = self._agc.process(raw)
@@ -229,6 +237,11 @@ class _Listener:
 
     async def _handle(self, data: bytes) -> None:
         self._emit(Event("bytes", data))
+        blk = block_codec.parse_block(data)
+        if blk is not None:
+            for ev in self._assembler.feed(blk):
+                await self._on_assembled(ev)
+            return
         frame = framing.parse(data)
         if frame is None:
             _log_rejected(data)
@@ -250,7 +263,31 @@ class _Listener:
             log.debug("duplicate burst copy ignored")
             return
         self._last_msg, self._last_msg_t = key, now
+        await self._deliver(message)
 
+    async def _on_assembled(self, ev: block_codec.Event) -> None:
+        """Handle an Assembler event: progress is logged; a complete message is delivered."""
+        if ev.kind == "progress":
+            if ev.complete:
+                log.info("COMPLETE (CRC ok) · pass %d/%d", ev.pass_seen, ev.repeats)
+            else:
+                log.info(
+                    "pass %d/%d · %d/%d bytes · %s",
+                    ev.pass_seen,
+                    ev.repeats,
+                    ev.bytes_held,
+                    ev.total,
+                    ev.text,
+                )
+            return
+        try:
+            message = payload_codec.decode(ev.ptype, ev.payload)
+        except ValueError as exc:
+            log.warning("message rejected: %s", exc)
+            return
+        await self._deliver(message)
+
+    async def _deliver(self, message: payload_codec.Payload) -> None:
         if message.type is not PayloadType.URL:
             # Never opened or acted on: only shown and logged.
             log.info("decoded %s payload (not opened): %s", message.type.name, message.text)
@@ -269,7 +306,7 @@ async def run(
 ) -> None:
     """Listen on the configured input device until the stream ends or is cancelled."""
     from baudspectrum.io import audio
-    from baudspectrum.modem import acoustic, afsk, agc, detect, spectrum, ultrasonic
+    from baudspectrum.modem import acoustic, afsk, agc, detect, pass_airtime, spectrum, ultrasonic
 
     def make_demod(mode: Mode) -> _Demod:
         if mode in _SPECTRUM_MODES:
@@ -288,6 +325,8 @@ async def run(
         detect.Detector(sr=SR),
         make_demod,
         acoustic=acoustic.Demod(SR) if fixed is None else None,
+        budget=cfg.budget_s,
+        pass_seconds=pass_airtime,
     )
     try:
         if fixed is not None:
