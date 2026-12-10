@@ -97,10 +97,10 @@ def _speed_literal(speed: str) -> Literal["rom", "turbo", "hyper"]:
 )
 @click.option(
     "--repeats",
-    type=click.IntRange(min=1),
-    default=5,
-    show_default=True,
-    help="Send the whole message this many times (multi-pass; receiver merges passes).",
+    type=click.IntRange(min=1, max=8),
+    default=None,
+    help="Send the whole message this many times, 1-8 (default: auto, about 60 s of passes "
+    "clamped to 3-8).",
 )
 @click.option("--visual", type=click.Choice(["bar", "border", "wave"]), default=None)
 @click.option("--no-theme", is_flag=True, help="Skip the boot screen and theme colours.")
@@ -127,7 +127,7 @@ def encode(
     play: bool,
     export_fmt: str | None,
     export_path: Path | None,
-    repeats: int,
+    repeats: int | None,
     visual: str | None,
     no_theme: bool,
     sim_noise: float | None,
@@ -233,7 +233,8 @@ def _run_daemon(cfg: Config) -> None:
     type=click.FloatRange(min=0, min_open=True),
     default=None,
     metavar="SECONDS",
-    help="Abandon a multi-pass message after this much silence (default: config, else 60).",
+    help="Abandon a multi-pass message after this much silence, as a floor above the "
+    "automatic per-message budget (default: config, else automatic).",
 )
 def listen(
     device: str | None,

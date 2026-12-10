@@ -13,7 +13,14 @@ import pytest
 from baudspectrum import modem
 from baudspectrum.codec import fec, framing
 from baudspectrum.codec import payload as payload_codec
-from baudspectrum.codec.blocks import Assembler, Block, Event, build_blocks, parse_block
+from baudspectrum.codec.blocks import (
+    Assembler,
+    Block,
+    Event,
+    build_blocks,
+    message_budget,
+    parse_block,
+)
 from baudspectrum.codec.payload import Payload
 from baudspectrum.codec.types import Mode, PayloadType
 from baudspectrum.modem import SAMPLE_RATE, receive_blocks, transmit_blocks
@@ -56,7 +63,7 @@ def _messages(events: list[Event]) -> list[Event]:
 
 def test_build_and_parse_roundtrip() -> None:
     payload = _payload(70)  # 32 + 32 + 6
-    frames = build_blocks(payload, TEXT, Mode.ACOUSTIC_BALANCED, MSGID)
+    frames = build_blocks(payload, TEXT, Mode.ACOUSTIC_BALANCED, MSGID, 3)
     assert len(frames) == 3
     parsed = [parse_block(f) for f in frames]
     assert all(isinstance(p, Block) for p in parsed)
@@ -65,6 +72,7 @@ def test_build_and_parse_roundtrip() -> None:
     assert {b.cnt for b in blks} == {3}
     assert {b.totlen for b in blks} == {70}
     assert {b.msgid for b in blks} == {MSGID}
+    assert {b.repeats for b in blks} == {3}
     assert {b.msgcrc for b in blks} == {framing.crc16(payload)}
     assert {b.mode for b in blks} == {Mode.ACOUSTIC_BALANCED}
     assert [len(b.data) for b in blks] == [32, 32, 6]
@@ -73,17 +81,17 @@ def test_build_and_parse_roundtrip() -> None:
 
 def test_build_rejects_bad_input() -> None:
     with pytest.raises(ValueError):
-        build_blocks(b"", TEXT, Mode.ACOUSTIC_FAST, MSGID)
+        build_blocks(b"", TEXT, Mode.ACOUSTIC_FAST, MSGID, 3)
     with pytest.raises(ValueError):
-        build_blocks(b"x" * 1025, TEXT, Mode.ACOUSTIC_FAST, MSGID)
+        build_blocks(b"x" * 1025, TEXT, Mode.ACOUSTIC_FAST, MSGID, 3)
     with pytest.raises(ValueError):
-        build_blocks(b"x" * 257, PayloadType.URL, Mode.ACOUSTIC_FAST, MSGID)
+        build_blocks(b"x" * 257, PayloadType.URL, Mode.ACOUSTIC_FAST, MSGID, 3)
     with pytest.raises(ValueError):
-        build_blocks(b"x", TEXT, Mode.ACOUSTIC_FAST, 256)
+        build_blocks(b"x", TEXT, Mode.ACOUSTIC_FAST, 256, 3)
 
 
 def test_bad_crc_block_is_discarded() -> None:
-    frame = build_blocks(_payload(40), TEXT, Mode.ACOUSTIC_FAST, MSGID)[0]
+    frame = build_blocks(_payload(40), TEXT, Mode.ACOUSTIC_FAST, MSGID, 3)[0]
     core = bytearray(_core(frame))
     core[13] ^= 0x01  # flip a data byte; FEC re-protects it so only the block CRC can catch it
     assert parse_block(fec.protect(bytes(core))) is None
@@ -107,7 +115,7 @@ def test_v1_and_v2_frames_are_not_blocks() -> None:
 
 def test_duplicate_block_ignored() -> None:
     clock = FakeClock()
-    frames = build_blocks(_payload(40), TEXT, Mode.ACOUSTIC_FAST, MSGID)
+    frames = build_blocks(_payload(40), TEXT, Mode.ACOUSTIC_FAST, MSGID, 3)
     asm = Assembler(clock=clock)
     first = asm.feed(parse_block(frames[0]))  # type: ignore[arg-type]
     again = asm.feed(parse_block(frames[0]))  # type: ignore[arg-type]
@@ -120,7 +128,7 @@ def test_duplicate_block_ignored() -> None:
 def test_out_of_order_completion_emits_once() -> None:
     clock = FakeClock()
     payload = _payload(70)
-    blks = [parse_block(f) for f in build_blocks(payload, TEXT, Mode.ACOUSTIC_FAST, MSGID)]
+    blks = [parse_block(f) for f in build_blocks(payload, TEXT, Mode.ACOUSTIC_FAST, MSGID, 3)]
     asm = Assembler(clock=clock)
     events: list[Event] = []
     for blk in reversed(blks):
@@ -141,7 +149,7 @@ def test_out_of_order_completion_emits_once() -> None:
 def test_gaps_render_as_underscores() -> None:
     clock = FakeClock()
     payload = b"A" * 32 + b"B" * 32 + b"C" * 10
-    blks = [parse_block(f) for f in build_blocks(payload, TEXT, Mode.ACOUSTIC_FAST, MSGID)]
+    blks = [parse_block(f) for f in build_blocks(payload, TEXT, Mode.ACOUSTIC_FAST, MSGID, 3)]
     asm = Assembler(clock=clock)
     (event,) = asm.feed(blks[1])  # type: ignore[arg-type]
     assert event.kind == "progress" and not event.complete
@@ -154,7 +162,7 @@ def test_invalid_utf8_renders_as_underscores() -> None:
     # 37 bytes: block 0 ends with the lead byte of "é" (C3); its continuation (A9) is in
     # block 1. Block 1 = A9 FF FE 'o' 'k'.
     payload = b"a" * 31 + b"\xc3" + b"\xa9\xff\xfe" + b"ok"
-    blks = [parse_block(f) for f in build_blocks(payload, TEXT, Mode.ACOUSTIC_FAST, MSGID)]
+    blks = [parse_block(f) for f in build_blocks(payload, TEXT, Mode.ACOUSTIC_FAST, MSGID, 3)]
     assert len(blks) == 2
     asm = Assembler(clock=clock)
     (partial,) = asm.feed(blks[0])  # type: ignore[arg-type]
@@ -168,12 +176,12 @@ def test_invalid_utf8_renders_as_underscores() -> None:
 def test_timeout_emits_partial_then_abandons() -> None:
     clock = FakeClock()
     payload = _payload(70)
-    blks = [parse_block(f) for f in build_blocks(payload, TEXT, Mode.ACOUSTIC_FAST, MSGID)]
-    asm = Assembler(budget=10.0, clock=clock)
+    blks = [parse_block(f) for f in build_blocks(payload, TEXT, Mode.ACOUSTIC_FAST, MSGID, 3)]
+    asm = Assembler(clock=clock)  # no pass airtime: the 30 s minimum budget applies
     asm.feed(blks[0])  # type: ignore[arg-type]
     clock.t = 5.0
     assert asm.flush() == []
-    clock.t = 10.0
+    clock.t = 30.0
     (final,) = asm.flush()
     assert final.kind == "progress" and not final.complete
     assert final.text == payload[:32].decode() + "_" * 38
@@ -194,7 +202,7 @@ def test_listener_routes_blocks_and_opens_only_complete_url() -> None:
 
     url = "https://example.org/" + "p" * 60
     body = payload_codec.encode(Payload(PayloadType.URL, url))
-    frames = build_blocks(body, PayloadType.URL, Mode.ACOUSTIC_BALANCED, MSGID)
+    frames = build_blocks(body, PayloadType.URL, Mode.ACOUSTIC_BALANCED, MSGID, 3)
     assert len(frames) >= 2
     events: list[ListenerEvent] = []
     opener = Opener()
@@ -223,7 +231,7 @@ def test_lost_block_recovered_on_second_pass_acoustic(seed: int) -> None:
     msgid = seed * 37 % 256
     x = transmit_blocks(payload, mode, TEXT, repeats=2, msgid=msgid)
     # Lose block 0 of pass 1: silence over its burst (pass 1 starts with block 0).
-    block0 = build_blocks(payload, TEXT, mode, msgid)[0]
+    block0 = build_blocks(payload, TEXT, mode, msgid, 2)[0]
     first_burst = len(modem._modulate(block0, mode, SAMPLE_RATE))
     lead = 8000
     x = np.concatenate([np.zeros(lead), x, np.zeros(lead)]).astype(np.float32)
@@ -267,3 +275,72 @@ def test_receive_returns_complete_v3_message() -> None:
     assert frame is not None
     assert frame.ptype == int(PayloadType.URL)
     assert frame.mode is Mode.SPECTRUM_TURBO
+
+
+def test_header_repeats_roundtrip() -> None:
+    payload = _payload(70)
+    for reps in range(1, 9):
+        frames = build_blocks(payload, TEXT, Mode.ACOUSTIC_FAST, MSGID, reps)
+        blks = [parse_block(f) for f in frames]
+        assert all(b is not None and b.repeats == reps for b in blks)
+        assert _core(frames[0])[7] == reps  # REPEATS byte sits right after CNT
+    for bad in (0, 9):
+        with pytest.raises(ValueError):
+            build_blocks(payload, TEXT, Mode.ACOUSTIC_FAST, MSGID, bad)
+
+
+def test_budget_formula() -> None:
+    assert message_budget(1, 1.0) == 30.0  # minimum
+    assert message_budget(3, 10.0) == pytest.approx(44.0)  # 1.3 * 3 * 10 + 5
+    assert message_budget(8, 20.0) == pytest.approx(213.0)  # 1.3 * 8 * 20 + 5
+
+
+def test_budget_is_per_message_from_header() -> None:
+    payload = _payload(70)
+    blks = [parse_block(f) for f in build_blocks(payload, TEXT, Mode.ACOUSTIC_FAST, MSGID, 3)]
+    clock = FakeClock()
+    asm = Assembler(clock=clock, pass_seconds=lambda _m, _c, _t: 10.0)
+    asm.feed(blks[0])  # type: ignore[arg-type]
+    clock.t = 43.0
+    assert asm.flush() == []
+    clock.t = 44.0  # 1.3 * REPEATS(3) * pass(10 s) + 5 s
+    assert len(asm.flush()) == 1
+
+
+def test_manual_budget_is_a_floor() -> None:
+    blks = [parse_block(f) for f in build_blocks(_payload(70), TEXT, Mode.ACOUSTIC_FAST, MSGID, 3)]
+    clock = FakeClock()
+    asm = Assembler(budget=100.0, clock=clock, pass_seconds=lambda _m, _c, _t: 10.0)
+    asm.feed(blks[0])  # type: ignore[arg-type]
+    clock.t = 60.0  # the header budget (44 s) is smaller, so the floor of 100 s applies
+    assert asm.flush() == []
+    clock.t = 100.0
+    assert len(asm.flush()) == 1
+
+
+def test_pass_airtime_is_exact() -> None:
+    payload = _payload(70)
+    mode = Mode.ACOUSTIC_BALANCED
+    frames = build_blocks(payload, TEXT, mode, MSGID, 3)
+    audio = sum(len(modem._modulate(f, mode, SAMPLE_RATE)) for f in frames)
+    expected = audio / SAMPLE_RATE + 2 * modem.BLOCK_GAP_S
+    assert modem.pass_airtime(mode, 3, 70) == pytest.approx(expected)
+
+
+def test_auto_repeats_short_url_and_260_char_text() -> None:
+    url = payload_codec.encode(Payload(PayloadType.URL, "https://example.org/fill"))
+    assert modem.auto_repeats(Mode.SPECTRUM_TURBO, len(url)) == 8
+    assert modem.auto_repeats(Mode.ACOUSTIC_BALANCED, len(url)) == 8
+    text = payload_codec.encode(Payload(TEXT, "abcdefghij" * 26))
+    assert len(text) == 260
+    assert modem.auto_repeats(Mode.ACOUSTIC_BALANCED, len(text)) == 3  # pass ~31.6 s
+
+
+def test_transmit_blocks_auto_matches_explicit_repeats() -> None:
+    payload = _payload(40)
+    auto = modem.auto_repeats(Mode.ACOUSTIC_FAST, len(payload))
+    x_auto = transmit_blocks(payload, Mode.ACOUSTIC_FAST, TEXT, msgid=1)
+    x_explicit = transmit_blocks(payload, Mode.ACOUSTIC_FAST, TEXT, repeats=auto, msgid=1)
+    assert np.array_equal(x_auto, x_explicit)
+    with pytest.raises(ValueError):
+        transmit_blocks(payload, Mode.ACOUSTIC_FAST, TEXT, repeats=9)

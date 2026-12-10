@@ -10,7 +10,9 @@ v3 message; :func:`receive_blocks` returns the raw v3 blocks for an :class:`Asse
 
 from __future__ import annotations
 
+import math
 import secrets
+from functools import cache
 from typing import Literal, Protocol
 
 import numpy as np
@@ -107,23 +109,49 @@ def transmit(
     return np.concatenate([burst, gap, burst]).astype(np.float32)
 
 
+@cache
+def airtime(mode: Mode, nbytes: int) -> float:
+    """Seconds of audio :func:`modulate` produces for one frame of ``nbytes`` bytes (exact)."""
+    return len(_modulate(bytes(nbytes), mode, SAMPLE_RATE)) / SAMPLE_RATE
+
+
+def pass_airtime(mode: Mode, cnt: int, totlen: int) -> float:
+    """Seconds for one pass of a v3 message: every block's airtime plus the gaps between."""
+    if totlen <= 0 or not 1 <= cnt <= block_codec.MAX_BLOCKS:
+        raise ValueError(f"bad layout: cnt={cnt} totlen={totlen}")
+    blocks = sum(airtime(mode, block_codec.wire_len(i, cnt, totlen)) for i in range(cnt))
+    return blocks + (cnt - 1) * BLOCK_GAP_S
+
+
+def auto_repeats(mode: Mode, totlen: int) -> int:
+    """Passes the sender plays by default: about 60 s of passes, clamped to 3..8."""
+    cnt = -(-totlen // block_codec.BLOCK_SIZE)
+    per_pass = pass_airtime(mode, cnt, totlen)
+    return min(block_codec.MAX_REPEATS, max(3, math.floor(60.0 / per_pass)))
+
+
 def transmit_blocks(
     payload: bytes,
     mode: Mode,
     ptype: PayloadType = PayloadType.URL,
-    repeats: int = 5,
+    repeats: int | None = None,
     msgid: int | None = None,
 ) -> NDArray[np.float32]:
     """Send ``payload`` as v3 blocks, the whole block sequence ``repeats`` times.
 
-    Each block is one burst (for every mode). ``msgid`` is random when not given and is the
-    same on every pass.
+    ``repeats`` (1..8) is written into every block header. ``None`` chooses it with
+    :func:`auto_repeats`. Each block is one burst (for every mode). ``msgid`` is random
+    when not given and is the same on every pass.
     """
-    if repeats < 1:
-        raise ValueError("repeats must be at least 1")
+    if not payload:
+        raise ValueError("payload is empty")
+    if repeats is None:
+        repeats = auto_repeats(mode, len(payload))
+    if not 1 <= repeats <= block_codec.MAX_REPEATS:
+        raise ValueError(f"repeats must be 1..{block_codec.MAX_REPEATS}")
     if msgid is None:
         msgid = secrets.randbelow(256)
-    blocks = block_codec.build_blocks(payload, ptype, mode, msgid)
+    blocks = block_codec.build_blocks(payload, ptype, mode, msgid, repeats)
     block_gap = np.zeros(round(BLOCK_GAP_S * SAMPLE_RATE), dtype=np.float32)
     pass_gap = np.zeros(round(PASS_GAP_S * SAMPLE_RATE), dtype=np.float32)
     pieces: list[NDArray[np.float32]] = []
@@ -162,7 +190,7 @@ def receive(x: NDArray[np.float32], sr: int = SAMPLE_RATE) -> Frame | None:
     """
     samples = np.asarray(x, dtype=np.float32).ravel()
     for mode in _block_order(samples, sr):
-        assembler = block_codec.Assembler(budget=float("inf"), clock=lambda: 0.0)
+        assembler = block_codec.Assembler(budget=float("inf"), clock=lambda: 0.0)  # never abandon
         for raw in _demodulate(mode, samples, sr):
             frame = framing.parse(raw)
             if frame is not None:
